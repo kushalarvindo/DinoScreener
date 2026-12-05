@@ -1,0 +1,148 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/desk_widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_card_bg"
+    android:orientation="vertical"
+    android:paddingStart="13dp"
+    android:paddingTop="11dp"
+    android:paddingEnd="13dp"
+    android:paddingBottom="11dp">
+
+    <!-- Top mode header (tap to cycle modes) -->
+    <LinearLayout
+        android:id="@+id/desk_widget_header_cycle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:clickable="true"
+        android:contentDescription="@string/desk_widget_cycle_desc"
+        android:focusable="true"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/desk_widget_index"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/widget_badge_pill_bg"
+            android:fontFamily="@font/silkscreen_bold"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:paddingStart="7dp"
+            android:paddingTop="3dp"
+            android:paddingEnd="7dp"
+            android:paddingBottom="3dp"
+            android:text="03"
+            android:textColor="#E2E6FF"
+            android:textSize="11.5sp"
+            android:typeface="monospace"
+            tools:ignore="HardcodedText,UnusedAttribute" />
+
+        <TextView
+            android:id="@+id/desk_widget_mode_label"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="7dp"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:fontFamily="@font/silkscreen_bold"
+            android:includeFontPadding="false"
+            android:letterSpacing="0.05"
+            android:maxLines="1"
+            android:text="DINO"
+            android:textColor="#E2E6F3"
+            android:textSize="10sp"
+            android:typeface="monospace"
+            tools:ignore="HardcodedText,UnusedAttribute" />
+
+        <ImageView
+            android:id="@+id/desk_widget_motif"
+            android:layout_width="16dp"
+            android:layout_height="16dp"
+            android:layout_marginStart="6dp"
+            android:importantForAccessibility="no"
+            android:src="@drawable/ic_widget_dino_pixel" />
+    </LinearLayout>
+
+    <!-- Proportionally scaled high-DPI Hero Stage (Flip / Rotary / Dino / Ambient) -->
+    <FrameLayout
+        android:id="@+id/desk_widget_hero_stage"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:clickable="true"
+        android:contentDescription="@string/desk_widget_cycle_desc"
+        android:focusable="true"
+        android:paddingTop="4dp"
+        android:paddingBottom="4dp">
+
+        <ImageView
+            android:id="@+id/desk_widget_hero_image"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:importantForAccessibility="no"
+            android:scaleType="fitCenter" />
+    </FrameLayout>
+
+    <!-- Full-width Vernier ruler (tap to cycle modes) -->
+    <LinearLayout
+        android:id="@+id/desk_widget_cycle_zone"
+        android:layout_width="match_parent"
+        android:layout_height="17dp"
+        android:clickable="true"
+        android:contentDescription="@string/desk_widget_cycle_desc"
+        android:focusable="true"
+        android:gravity="bottom|center_horizontal"
+        android:orientation="horizontal">
+
+        <ImageView android:id="@+id/desk_tick_0" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:importantForAccessibility="no" android:scaleType="center" android:src="@drawable/widget_tick_major" />
+        <ImageView android:id="@+id/desk_tick_1" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:importantForAccessibility="no" android:scaleType="center" android:src="@drawable/widget_tick_minor" />
+        <ImageView android:id="@+id/desk_tick_2" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:importantForAccessibility="no" android:scaleType="center" android:src="@drawable/widget_tick_minor" />
+        <ImageView android:id="@+id/desk_tick_3" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:importantForAccessibility="no" android:scaleType="center" android:src="@drawable/widget_tick_major" />
+        <ImageView android:id="@+id/desk_tick_4" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:importantForAccessibility="no" android:scaleType="center" android:src="@drawable/widget_tick_minor" />
+        <ImageView android:id="@+id/desk_tick_5" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:importantForAccessibility="no" android:scaleType="center" android:src="@drawable/widget_tick_minor" />
+        <ImageView android:id="@+id/desk_tick_6" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:importantForAccessibility="no" android:scaleType="center" android:src="@drawable/widget_tick_major" />
+        <ImageView android:id="@+id/desk_tick_7" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:importantForAccessibility="no" android:scaleType="center" android:src="@drawable/widget_tick_minor" />
+        <ImageView android:id="@+id/desk_tick_8" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:importantForAccessibility="no" android:scaleType="center" android:src="@drawable/widget_tick_minor" />
+        <ImageView android:id="@+id/desk_tick_9" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:importantForAccessibility="no" android:scaleType="center" android:src="@drawable/widget_tick_active" />
+        <ImageView android:id="@+id/desk_tick_10" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:importantForAccessibility="no" android:scaleType="center" android:src="@drawable/widget_tick_minor" />
+        <ImageView android:id="@+id/desk_tick_11" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:importantForAccessibility="no" android:scaleType="center" android:src="@drawable/widget_tick_minor" />
+        <ImageView android:id="@+id/desk_tick_12" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:importantForAccessibility="no" android:scaleType="center" android:src="@drawable/widget_tick_major" />
+    </LinearLayout>
+
+    <!-- Bottom tactile Desk mode launch pill -->
+    <LinearLayout
+        android:id="@+id/desk_widget_launch_zone"
+        android:layout_width="match_parent"
+        android:layout_height="38dp"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/widget_keycap_bg"
+        android:clickable="true"
+        android:contentDescription="@string/desk_widget_open_desc"
+        android:focusable="true"
+        android:gravity="center"
+        android:orientation="horizontal">
+
+        <ImageView
+            android:id="@+id/desk_widget_launch_icon"
+            android:layout_width="17dp"
+            android:layout_height="17dp"
+            android:importantForAccessibility="no"
+            android:src="@drawable/ic_desk_duotone" />
+
+        <TextView
+            android:id="@+id/desk_widget_launch_text"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="7dp"
+            android:fontFamily="sans-serif-medium"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:text="Desk mode"
+            android:textColor="#E2E6FF"
+            android:textSize="12.5sp"
+            tools:ignore="HardcodedText" />
+    </LinearLayout>
+</LinearLayout>

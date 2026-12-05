@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    android:id="@+id/desk_widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_card_bg"
+    android:gravity="center"
+    android:orientation="vertical"
+    android:paddingStart="6dp"
+    android:paddingTop="6dp"
+    android:paddingEnd="6dp"
+    android:paddingBottom="10dp">
+
+    <FrameLayout
+        android:id="@+id/desk_widget_launch_zone"
+        android:layout_width="36dp"
+        android:layout_height="36dp"
+        android:background="@drawable/widget_keycap_bg"
+        android:clickable="true"
+        android:contentDescription="@string/desk_widget_open_desc"
+        android:focusable="true">
+
+        <ImageView
+            android:id="@+id/desk_widget_launch_icon"
+            android:layout_width="18dp"
+            android:layout_height="18dp"
+            android:layout_gravity="center"
+            android:importantForAccessibility="no"
+            android:src="@drawable/ic_desk_duotone" />
+    </FrameLayout>
+
+    <TextView
+        android:id="@+id/desk_widget_mode_label"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="3dp"
+        android:clickable="true"
+        android:contentDescription="@string/desk_widget_cycle_desc"
+        android:ellipsize="end"
+        android:focusable="true"
+        android:fontFamily="@font/silkscreen_bold"
+        android:gravity="center"
+        android:includeFontPadding="false"
+        android:letterSpacing="0.0"
+        android:maxLines="1"
+        android:paddingStart="2dp"
+        android:paddingTop="1dp"
+        android:paddingEnd="2dp"
+        android:paddingBottom="1dp"
+        android:text="DINO"
+        android:textColor="#E2E6FF"
+        android:textSize="7sp"
+        android:typeface="monospace"
+        tools:ignore="HardcodedText,UnusedAttribute" />
+</LinearLayout>

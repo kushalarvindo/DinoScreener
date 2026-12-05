@@ -1,0 +1,14 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Left split-flap card (top half + bottom half with clean transparent split gap) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M4.2,5.5h5.3a1.5,1.5 0,0 1,1.5 1.5v4.1H2.7V7a1.5,1.5 0,0 1,1.5 -1.5zM2.7,12.9h8.3V17a1.5,1.5 0,0 1,-1.5 1.5H4.2A1.5,1.5 0,0 1,2.7 17v-4.1z" />
+    <!-- Right split-flap card -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M14.5,5.5h5.3a1.5,1.5 0,0 1,1.5 1.5v4.1h-8.3V7a1.5,1.5 0,0 1,1.5 -1.5zM13,12.9h8.3V17a1.5,1.5 0,0 1,-1.5 1.5h-5.3A1.5,1.5 0,0 1,13 17v-4.1z" />
+</vector>
