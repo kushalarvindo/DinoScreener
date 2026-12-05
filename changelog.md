@@ -1,14 +1,14 @@
 # Changelog
 
-## [v6.3] - 2026-12-03
+## [v6.3] - 2026-12-05
 
 ### 📱 Dinoscreener for Android (New!)
 Dinoscreener now runs natively on Android (Android 6 through 15), both as a charging screensaver and as an instant **Desk mode** whenever you just want a cozy desk clock.
 
-- **All 4 clock modes**: Flip Clock, Rotary Clock (with landscape layout, live weather, and battery readout), Dino Runner, and Ambient Mode.
-- **Quick access**: Pin **Desk mode** right to your launcher, add the Desk mode or 4-mode cycle tile to Quick Settings (works over the lock screen too), or drop the new Material You **Vernier dial** widget onto your home screen in compact or expanded size.
-- **Material You Settings**: Pulls dynamic colors straight from your wallpaper (or pick your own with recent color history), includes 7 built-in fonts plus custom font, Dino sprite, and chime import, Pixel-style **Now Playing** track info, a hide-from-launcher toggle, and some fun tap easter eggs (confetti bursts & cycling header kaomojis).
-- **Made for OLED phones**: Adaptive room-light brightness with extra dimming, battery-friendly weather updates, burn-in pixel shifting, automatic overheat pause protection, and background update checks only while charging.
+- **All 4 clock modes**: Flip Clock, Rotary Clock (with landscape layout, live weather conditions, and battery status), Dino Runner, and Ambient Mode.
+- **Quick access & widgets**: Pin **Desk mode** to your launcher, add Quick Settings tiles (**Desk mode** opens straight over the lock screen without unlocking), or add resizable Material You home screen widgets with live previews. Tap anywhere on a widget to switch modes, or hit **Desk mode** to launch.
+- **Material You & customization**: Dynamic wallpaper colors (plus custom color history), 7 built-in fonts, custom font/sprite/chime import, Pixel-style **Now Playing** track info, a hide-from-launcher toggle, smoother launch animations even on 60Hz screens, and confetti & kaomoji easter eggs.
+- **Made for OLED phones**: Adaptive room-light brightness with extra dimming, battery-friendly weather updates, burn-in pixel shifting, automatic overheat pause protection, and silent update checks while charging.
 
 ---
 
