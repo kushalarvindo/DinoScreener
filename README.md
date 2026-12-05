@@ -114,15 +114,19 @@ I also brought DinoScreener over to Android! It packs all four modes (**Flip**, 
   <table>
     <tr>
       <td align="center">
-        <img src="screenshots/android/settings.png" width="220" alt="DinoScreener Android Settings"><br />
+        <img src="screenshots/android/settings.png" width="195" alt="DinoScreener Android Settings"><br />
         <sub>Main Settings &amp; Live Preview</sub>
       </td>
       <td align="center">
-        <img src="screenshots/android/desk-mode.png" width="220" alt="DinoScreener Android Desk Mode"><br />
+        <img src="screenshots/android/desk-mode.png" width="195" alt="DinoScreener Android Desk Mode"><br />
         <sub>Desk Mode &amp; Now Playing</sub>
       </td>
       <td align="center">
-        <img src="screenshots/android/about.png" width="220" alt="DinoScreener Android About"><br />
+        <img src="screenshots/android/widgets.png" width="195" alt="DinoScreener Home Screen Widgets"><br />
+        <sub>Home Screen Widgets</sub>
+      </td>
+      <td align="center">
+        <img src="screenshots/android/about.png" width="195" alt="DinoScreener Android About"><br />
         <sub>About &amp; In-App Updates</sub>
       </td>
     </tr>
