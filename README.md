@@ -1,12 +1,12 @@
 <div align="center">
   <img src="app_icon.png" width="96" height="96" alt="Dinoscreener Logo" style="border-radius: 20px;" />
   <h1>🦕 Dinoscreener</h1>
-  <p><strong>The modern, ultra-aesthetic clock screensaver suite for Windows & Linux.</strong></p>
-  <p>Featuring <strong>Rotary Clock</strong>, <strong>Flip Clock</strong>, and <strong>Dino Runner</strong> with real-time physics, a visionOS-inspired fullscreen studio, and custom typography & sprite imports.</p>
+  <p><strong>A chill, aesthetic clock screensaver for Windows, Linux &amp; Android.</strong></p>
+  <p>Comes with <strong>Flip Clock</strong>, <strong>Rotary Clock</strong>, <strong>Dino Runner</strong>, and <strong>Ambient Mode</strong>, plus hourly chimes and custom fonts &amp; sprites.</p>
 
   <p>
     <a href="https://github.com/kushalarvindo/dinoscreener/releases"><img src="https://img.shields.io/github/v/release/kushalarvindo/dinoscreener?color=0078D4&style=flat-square" alt="Latest Release" /></a>
-    <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-0078D4?style=flat-square&logo=windows&logoColor=white" alt="Platform" />
+    <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20Android-0078D4?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python" />
     <img src="https://img.shields.io/badge/GUI-PyQt6-41CD52?style=flat-square&logo=qt&logoColor=white" alt="PyQt6" />
     <img src="https://img.shields.io/badge/License-MIT-gray?style=flat-square" alt="License" />
@@ -17,96 +17,138 @@
 <br />
 
 <div align="center">
-  <img src="screenshots/dino.gif" alt="Dinoscreener Screenshot" width="800">
+  <img src="screenshots/dino.gif" alt="Dinoscreener in action" width="800">
 </div>
 
 ---
 
 ## 👋 Hey there!
 
-Tired of boring Windows screensavers that look like they haven't seen an update since Windows XP? Me too.
+Tired of boring Windows screensavers that look like they haven't been touched since Windows XP? Same.
 
-I built **Dinoscreener** because I wanted something clean, distraction-free, and genuinely aesthetic for my desk setup. Whether you're pulling an all-nighter studying, giving your OLED display a little downtime, or just vibing to lo-fi beats, Dinoscreener turns your monitor into a stunning minimalist centerpiece with flipping tiles, hourly chimes, and an offline Dino runner that actually jumps over cacti in real time.
-
----
-
-## 🎨 Three Distinct Clock Modes
-
-Switch between them on the fly using the **Up / Down arrow keys**, the floating mode switcher, or right from the visual settings studio!
-
-| Mode | What makes it cool | Preview |
-|---|---|---|
-| **Rotary Clock** | A hypnotic dual-ring rotary dial calculating rotation angles with exact trigonometry for a sleek spinning wheel effect. Includes real-time weather and battery telemetry. | <img src="screenshots/rotary-clock.png" width="260" alt="Rotary Clock"> |
-| **Flip Clock** | Vintage mechanical split-flap aesthetic using 3D perspective scaling to simulate realistic tile drops. Super customizable with leading zero toggles and scale slider. | <img src="screenshots/flip-clock.png" width="260" alt="Flip Clock"> |
-| **Dino Runner** | The legendary offline Chrome Dino game, running on auto-pilot with authentic gravity physics, obstacles, and the ability to drop in your own custom fonts and character sprites! | <img src="screenshots/dino-runner.png" width="260" alt="Dino Game"> |
+I built **Dinoscreener** because I wanted something clean, cozy, and actually fun to have on my desk. Whether you're studying late at night, resting an OLED monitor, or just listening to music, it turns your screen into something nice to look at: flipping clock cards, a spinning watch dial, soft glowing orbs, hourly chimes, and a little Dino running across your screen jumping over cacti.
 
 ---
 
-## 🥽 Spatial Fullscreen Studio Mode (`[ ⛶ ]`)
+## 🎨 Four Modes in One
+
+Use **`↑` / `↓`** anytime to switch modes, or tap **`Space`** to jump into Ambient Mode and back.
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="screenshots/desktop-v6.3/flip-clock.png" width="400" alt="Flip Clock"><br />
+      <strong>Flip Clock</strong><br />
+      <sub>Classic split-flap tiles that flip smoothly every minute, with an optional soft glow behind them.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="screenshots/desktop-v6.3/rotary-clock.png" width="400" alt="Rotary Clock"><br />
+      <strong>Rotary Clock</strong><br />
+      <sub>A spinning dual-ring dial inspired by the Pixel Watch, with the date, weather, and battery beside it.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="screenshots/desktop-v6.3/dino-runner.png" width="400" alt="Dino Runner"><br />
+      <strong>Dino Runner</strong><br />
+      <sub>The offline Chrome Dino running on autopilot, dodging cacti and birds. Swap the font or sprite anytime.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="screenshots/desktop-v6.3/ambient-mode.png" width="400" alt="Ambient Mode"><br />
+      <strong>Ambient Mode</strong><br />
+      <sub>Slow, drifting color orbs on pure black for late-night desk vibes. Pick a preset palette or make your own.</sub>
+    </td>
+  </tr>
+</table>
+
+Your orb colors also double as a subtle glow behind the clocks if you turn Ambient Mode glow on.
+
+---
+
+## 🥽 Fullscreen Studio Mode
 
 <div align="center">
-  <img src="screenshots/studio-v6.2.png" alt="Fullscreen Studio Mode" width="800">
+  <img src="screenshots/desktop-v6.3/studio.png" alt="Fullscreen Studio Mode" width="800">
 </div>
 
-Hit **Studio** in the settings menu to enter **Fullscreen Studio Mode** — an immersive, Apple visionOS-inspired interactive control room:
+Click **Studio** in Settings to preview everything fullscreen while tweaking it live:
 
-- **True Edge-to-Edge Canvas**: The normal window chrome completely disappears. The live clock fills 100% of your screen on pure `#000000` black so OLED screens can completely shut off their pixels.
-- **Luminous Spatial Grabber Bars**: Hover near the sleek glowing pills at the top, left, or right edges to slide out translucent obsidian glass drawers containing your settings.
-- **Symmetrical Mode Capsule**: A floating bottom dock lets you switch clock styles instantly while previewing them at your monitor's true full resolution.
-- **Glass drawers** keep their frosted look while the clock runs behind them. Studio caches the glass so it can spend its time drawing the clock.
-- **Seamless State Sync**: Tweak anything in Fullscreen Studio and tap `Esc` or `✕ Exit` — all your changes instantly sync back to the main settings window without missing a beat.
+- Pure black background that fills your whole screen, great for OLED displays.
+- Hover near the little pill bars on the top, left, or right edges to slide out your settings panels.
+- Switch between all 4 modes from the floating bar at the bottom and see changes right away.
+- Hit `Esc` or **Exit** when you're happy, and all your changes stay synced with Settings.
 
 ---
 
-## 🎛️ The Visual Settings Studio
+## 🎛️ Make It Yours
 
 <div align="center">
-  <img src="screenshots/settings-v6.2.png" alt="Settings UI" width="750">
+  <img src="screenshots/desktop-v6.3/settings.png" alt="Dinoscreener Settings" width="750">
 </div>
 
-- Pick a clock under the preview and its settings pop up in the first panel. **Appearance** is for brightness and ambient lighting. **Behavior** is where the hourly chimes live, whichever clock you pick.
-- **Drag & Drop Custom Fonts & Sprites**: Don't like the default fonts? Drag and drop any `.ttf` or `.otf` file onto the window to customize clock numbers. Want your own character instead of the Dino? Drag and drop any `.png` sprite!
-- **Acoustic Hourly Chimes**: 4 handcrafted chime sounds (*Acoustic Bell*, *Windows Modern Chime*, *Zen Singing Bowl*, *Minimal Watch Ping*), complete with a tactile volume slider and a **Test** button. You can even import your own custom `.wav` chime sound!
-- **Burn-in protection** gently moves the clock over time. You can turn it on in Appearance.
-- **System Intercepts & Security**:
-  - **Strict Exit (`Ctrl + Z`)**: Keeps the screensaver locked on screen against accidental bumps until you enter `Ctrl + Z`.
-  - **Ignore Media Keys**: Volume dials and Spotify track skips won't dismiss your screensaver.
-  - **Windows Key Guard**: Suppresses accidental Start Menu popups.
+- **Drag & drop fonts and sprites**: Drop any `.ttf` or `.otf` font onto Settings to change the clock numbers, or drop a `.png` to replace the Dino with your own character.
+- **Hourly chimes**: Pick from 4 built-in chimes (*Acoustic Bell*, *Windows Modern Chime*, *Zen Singing Bowl*, *Minimal Watch Ping*) or drop in your own audio file.
+- **Burn-in protection**: Slowly nudges the clock around over time so static pixels don't sit in one spot.
+- **Keep it from closing by accident**: Lock the screen with `Ctrl + Z`, ignore media keys so volume/skip buttons don't wake it up, or block accidental Windows key presses.
+- **Easy updates**: Check for new releases right from the About window and see what changed before installing.
 
 ---
 
-## ⌨️ Shortcuts & Hotkeys
+## ⌨️ Shortcuts
 
-While the screensaver is running, you're in full control:
-
-| Key | Action |
+| Key | What it does |
 |---|---|
-| **`Spacebar`** | Toggle Ambient Mode backlight orbs (or respawn Dino if game over) |
-| **`Arrow Up` / `Arrow Down`** | Switch instantly between Flip Clock, Rotary Clock, and Dino Runner |
-| **`+` / `-`** | Scale the clock larger or smaller |
-| **`Ctrl + Z`** | Unlock screensaver when Strict Lock is enabled |
-| **`Esc`** | Exit Fullscreen Studio Mode back to Settings |
+| **`↑` / `↓`** | Switch between Flip Clock, Rotary Clock, Dino Runner, and Ambient Mode |
+| **`Spacebar`** | Toggle Ambient Mode / clock glow (or jump back to your last clock) |
+| **`+` / `-`** | Make the clock bigger or smaller |
+| **`Ctrl + Z`** | Unlock when **Lock on exit** is turned on |
+| **`Esc`** | Leave Fullscreen Studio Mode |
 
 ---
 
-## 🚀 Download & Installation
+## 📱 DinoScreener for Android (v6.3)
 
-### 🪟 Windows (Recommended)
-You can grab the pre-compiled binaries directly from the [Releases](https://github.com/kushalarvindo/dinoscreener/releases) page:
+I also brought DinoScreener over to Android! It packs all four modes (**Flip**, **Rotary**, **Dino**, and **Ambient**), **Desk mode** for keeping your phone on a stand, and works as a native Android screensaver while charging.
 
-1. **Install as Native Windows Screensaver (`.scr`)**:
-   - Download [Dinoscreener.scr](https://github.com/kushalarvindo/dinoscreener/releases/download/v6.2/Dinoscreener.scr).
+<div align="center">
+  <table>
+    <tr>
+      <td align="center">
+        <img src="screenshots/android/settings.png" width="220" alt="DinoScreener Android Settings"><br />
+        <sub>Main Settings &amp; Live Preview</sub>
+      </td>
+      <td align="center">
+        <img src="screenshots/android/desk-mode.png" width="220" alt="DinoScreener Android Desk Mode"><br />
+        <sub>Desk Mode &amp; Now Playing</sub>
+      </td>
+      <td align="center">
+        <img src="screenshots/android/about.png" width="220" alt="DinoScreener Android About"><br />
+        <sub>About &amp; In-App Updates</sub>
+      </td>
+    </tr>
+  </table>
+</div>
+
+---
+
+## 🚀 Download & Install
+
+### 🪟 Windows
+Grab the latest build from the [Releases](https://github.com/kushalarvindo/dinoscreener/releases) page:
+
+1. **As a Windows Screensaver (`.scr`)**:
+   - Download [Dinoscreener.scr](https://github.com/kushalarvindo/dinoscreener/releases/download/v6.3/Dinoscreener.scr).
    - Right-click **`Dinoscreener.scr`** $\rightarrow$ **Install**.
-   - The classic Windows Screen Saver dialog will pop up. Click **Settings...** to open the studio!
+   - Click **Settings...** in the Windows Screen Saver window to customize it.
 
-2. **Standalone Portable App (`.exe`)**:
-   - Download [Dinoscreener.exe](https://github.com/kushalarvindo/dinoscreener/releases/download/v6.2/Dinoscreener.exe) and launch it anywhere — no installer required.
+2. **As a standalone app (`.exe`)**:
+   - Download [Dinoscreener.exe](https://github.com/kushalarvindo/dinoscreener/releases/download/v6.3/Dinoscreener.exe) and open it directly.
 
 > [!NOTE]
-> Windows may show a SmartScreen prompt the first time you launch the app.
+> Windows might show a SmartScreen warning the first time you open it since it's an unsigned indie build.
 
 ### 🐧 Linux
-1. Grab **`dinoscreener-linux-x86_64.tar.gz`** from [Releases](https://github.com/kushalarvindo/dinoscreener/releases).
+1. Download **`dinoscreener-linux-x86_64.tar.gz`** from [Releases](https://github.com/kushalarvindo/dinoscreener/releases).
 2. Extract and run the installer:
    ```bash
    tar -xzvf dinoscreener-linux-x86_64.tar.gz
@@ -114,13 +156,17 @@ You can grab the pre-compiled binaries directly from the [Releases](https://gith
    chmod +x install-linux.sh
    ./install-linux.sh
    ```
-3. Run `dinoscreener --settings` to customize or `dinoscreener --fullscreen` to start relaxing.
+3. Run `dinoscreener --settings` to customize it or `dinoscreener --fullscreen` to launch. *(On Fedora KDE Wayland, see [FEDORA.md](FEDORA.md) for `install-linux.py` + `swayidle` setup.)*
+
+### 📱 Android
+1. Download [DinoScreener-v6.3.apk](https://github.com/kushalarvindo/dinoscreener/releases/download/v6.3/DinoScreener-v6.3.apk) (or grab the latest **`.apk`** from [Releases](https://github.com/kushalarvindo/dinoscreener/releases)) and install it on your phone.
+2. Open **DinoScreener** and tap **Set screensaver** (or **Desk mode** to keep it on your stand).
 
 ---
 
-## 🛠️ Building from Source
+## 🛠️ Build It Yourself
 
-If you like compiling things yourself, here’s the Windows build in PowerShell.
+If you want to run or build it from source on Windows:
 
 ```powershell
 git clone https://github.com/kushalarvindo/dinoscreener.git
@@ -133,8 +179,6 @@ Copy-Item dist/Dinoscreener.exe Dinoscreener.scr
 ---
 
 <div align="center">
-  <p>Built with ❤️, Python, and caffeine by <b>Kushal :)</b> 👋 (<a href="https://github.com/kushalarvindo">@kushalarvindo</a>)</p>
-  <p>If you enjoy Dinoscreener, give it a ⭐ on GitHub — it means the world!</p>
-  <br />
-  <a href="https://github.com/kushalarvindo/dinoscreener"> </a>
+  <p>Built by <b>Kushal :)</b> (<a href="https://github.com/kushalarvindo">@kushalarvindo</a>)</p>
+  <p>If you end up using it on your setup, a ⭐ on GitHub is always appreciated!</p>
 </div>

@@ -1,5 +1,6 @@
 import sys
 import math
+from pathlib import Path
 import ctypes
 import json
 import os
@@ -12,12 +13,16 @@ import tempfile
 import zipfile
 import shutil
 import re
+import html
+import base64
+if sys.platform.startswith("linux"):
+    import linux_idle
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QDialog, QVBoxLayout, QHBoxLayout, QLabel, 
     QLineEdit, QCheckBox, QPushButton as NativePushButton, QColorDialog, QFormLayout, QSlider, 
     QFileDialog, QStackedWidget, QFrame, QGridLayout, QComboBox, QFontComboBox, 
     QStackedLayout, QGraphicsOpacityEffect, QGraphicsDropShadowEffect, QProgressBar, QMessageBox, QSizePolicy,
-    QStyle, QStyleOption, QStyleOptionButton, QStyleOptionSlider, QScrollArea
+    QStyle, QStyleOption, QStyleOptionButton, QStyleOptionSlider, QScrollArea, QButtonGroup
 )
 from PyQt6.QtCore import (
     Qt, QTimer, QTime, QRectF, QDate, QPointF, QByteArray, QThread,
@@ -25,7 +30,7 @@ from PyQt6.QtCore import (
     QParallelAnimationGroup, QSize, QUrl, QVariantAnimation, QRect, QPoint, QEvent, QObject
 )
 from PyQt6.QtGui import (
-    QPainter, QColor, QFont, QPen, QRadialGradient, QLinearGradient, QPainterPath, 
+    QPainter, QColor, QCursor, QIntValidator, QFont, QFontMetricsF, QPen, QRadialGradient, QLinearGradient, QPainterPath, 
     QFontDatabase, QPixmap, QImage, QIcon, QBrush, QDesktopServices, QShortcut, QKeySequence, QOpenGLContext, QSurfaceFormat, QRegion
 )
 
@@ -42,7 +47,8 @@ class QPushButton(NativePushButton):
         self.initStyleOption(option)
         dpr = self.devicePixelRatioF()
         key = (self.width(), self.height(), dpr, option.state.value,
-               option.features.value, option.palette.cacheKey(), self.styleSheet())
+               option.features.value, option.palette.cacheKey(), self.styleSheet(),
+               self.property('resetState'), bool(self.property('savedState')), self.property('customAccentColor'))
         if getattr(self, '_bevel_key', None) != key:
             scale = dpr * 2.0
             panel = QImage(math.ceil(self.width()*scale), math.ceil(self.height()*scale),
@@ -64,14 +70,25 @@ class QPushButton(NativePushButton):
                 if not enabled:
                     fill.setAlpha(20)
                 border = QColor(255,255,255,0 if primary or text_action else 61)
+                pen_w = 1.0
                 if self.hasFocus() and self.testAttribute(Qt.WidgetAttribute.WA_KeyboardFocusChange):
                     border = QColor('#DCE5EE')
                 reset_state = self.property('resetState')
+                saved_state = bool(self.property('savedState'))
+                custom_accent = self.property('customAccentColor')
                 if reset_state == 1:
                     fill = QColor('#841E26')
+                elif saved_state:
+                    fill = QColor(36, 74, 60) if hover else QColor(24, 52, 42)
+                    border = QColor(110, 231, 183, 130 if hover else 95)
                 elif text_action and hover:
                     fill = QColor('#FFB4AB')
-                p.setPen(QPen(border, 1))
+                elif custom_accent and QColor(str(custom_accent)).isValid():
+                    accent_col = QColor(str(custom_accent))
+                    fill = QColor(accent_col.red(), accent_col.green(), accent_col.blue(), 72 if pressed else 56 if hover else 36)
+                    border = QColor(accent_col.red(), accent_col.green(), accent_col.blue(), 225)
+                    pen_w = 1.4
+                p.setPen(QPen(border, pen_w))
                 p.setBrush(fill)
                 p.drawRoundedRect(QRectF(self.rect()).adjusted(1,1,-1,-1), radius, radius)
             else:
@@ -84,26 +101,43 @@ class QPushButton(NativePushButton):
         painter.drawImage(QRectF(self.rect()), self._bevel_image)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         if self.objectName() == 'closeIconBtn':
-            center = QPointF(self.rect().center()) + QPointF(0.5, 0.5)
-            pen = QPen(QColor('#FFFFFF' if self.underMouse() else '#92A4B8'), 1.8)
+            center = QRectF(self.rect()).center()
+            pen = QPen(QColor('#FFFFFF' if self.underMouse() else '#DCE5EE'), 1.6)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             painter.setPen(pen)
             painter.drawLine(center + QPointF(-6, -6), center + QPointF(6, 6))
             painter.drawLine(center + QPointF(6, -6), center + QPointF(-6, 6))
         elif not self.icon().isNull() and self.text():
             label = self.text()
-            gap = 7
-            width = self.fontMetrics().horizontalAdvance(label)
+            fm = self.fontMetrics()
+            tight = fm.tightBoundingRect(label)
+            glyph_w = tight.width() if tight.width() > 0 else fm.horizontalAdvance(label)
+            left_bearing = tight.left() if tight.width() > 0 else 0
+            gap = 6 if self.width() <= 64 else 7
             size = self.iconSize()
-            left = (self.width()-width-gap-size.width())//2
-            self.icon().paint(painter, QRect(left,(self.height()-size.height())//2,size.width(),size.height()), Qt.AlignmentFlag.AlignCenter, QIcon.Mode.Normal if self.isEnabled() else QIcon.Mode.Disabled)
+            start_x = (self.width() - (size.width() + gap + glyph_w)) / 2.0
+            icon_rect = QRect(round(start_x), round((self.height() - size.height()) / 2.0), size.width(), size.height())
             color = option.palette.buttonText().color()
-            if self.property('resetState') == 1:
-                color = QColor('#FFFFFF')
-            elif self.text() in ('Reset Defaults','Resetted!') and self.underMouse():
-                color = QColor('#401018')
+            if self.text() in ('Reset Defaults', 'Are you Sure?', 'Resetted!'):
+                if self.property('resetState') == 1:
+                    color = QColor('#FFFFFF')
+                elif option.state & QStyle.StateFlag.State_MouseOver:
+                    color = QColor('#401018')
+                tint_key = (self.icon().cacheKey(), size.width(), size.height(), dpr, color.rgba())
+                if getattr(self, '_reset_tint_key', None) != tint_key:
+                    pixmap = self.icon().pixmap(size, dpr)
+                    tint = QPainter(pixmap)
+                    tint.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+                    tint.fillRect(pixmap.rect(), color)
+                    tint.end()
+                    self._reset_tint_key, self._reset_pixmap = tint_key, pixmap
+                painter.drawPixmap(icon_rect, self._reset_pixmap)
+            else:
+                self.icon().paint(painter, icon_rect, Qt.AlignmentFlag.AlignCenter,
+                                  QIcon.Mode.Normal if self.isEnabled() else QIcon.Mode.Disabled)
             painter.setPen(color)
-            painter.drawText(QRect(left+size.width()+gap,0,width+1,self.height()),Qt.AlignmentFlag.AlignVCenter,label)
+            baseline_y = self.height() / 2.0 + fm.capHeight() / 2.0
+            painter.drawText(QPointF(start_x + size.width() + gap - left_bearing, baseline_y), label)
         else:
             self.style().drawControl(QStyle.ControlElement.CE_PushButtonLabel, option, painter, self)
         painter.end()
@@ -127,6 +161,9 @@ class ClockGLSurface(QOpenGLWidget if QOpenGLWidget is not None else QWidget):
     def __init__(self,clock):
         super().__init__(clock)
         self.clock=clock
+        if clock.studio_mode:
+            # Keep the completed canvas available when Windows recomposes the Studio overlays.
+            self.setUpdateBehavior(QOpenGLWidget.UpdateBehavior.PartialUpdate)
         self.paint_count=0
         self.last_frame_ms=0
         self.engine_name='pending'
@@ -252,7 +289,7 @@ def save_demo_capture(widget,path):
 MATERIAL = {'primary': '#92A4B8', 'on_primary': '#15202B', 'track': '#424A53', 'outline': '#84909D', 'text': '#E5E5E5'}
 
 def action_icon(text, color):
-    choices = {'apply': None, 'github':'github-twotone', 'test':'play-twotone',
+    choices = {'apply': 'apply-twotone', 'saved': 'saved-twotone', 'github':'github-twotone', 'test':'play-twotone',
                'custom':'paint-drop-twotone', 'install':'download-twotone',
                'download':'download-twotone', 'close':'close', 'exit':'close',
                'reset':'backup-restore', 'update':'backup-restore'}
@@ -266,14 +303,29 @@ def load_ui_font():
         app._sans_flex_id = QFontDatabase.addApplicationFont(os.path.join(os.path.dirname(__file__), 'ui-assets', 'GoogleSansFlex.ttf'))
 
 
+def load_clock_font():
+    app = QApplication.instance()
+    if not hasattr(app, '_bungee_id'):
+        app._bungee_id = QFontDatabase.addApplicationFont(str(Path(__file__).with_name('Bungee-Regular.ttf')))
+
+
+def about_artwork(text):
+    if sys.platform.startswith("linux"):
+        for emoji, asset in (("👋", "wave"), ("😊", "smile")):
+            path = Path(__file__).resolve().parent / "ui-assets" / (asset + ".svg")
+            url = QUrl.fromLocalFile(str(path)).toString(QUrl.ComponentFormattingOption.FullyEncoded)
+            text = text.replace(emoji, f'<img src="{url}" alt="{emoji}" width="15" height="15" valign="middle">')
+    return text
+
+
 def polish_controls(root, accent):
     """Shared desktop control treatment; no additional widgets or effects."""
     ink, hover, pressed = get_color_variants(accent)
     for label in root.findChildren(QLabel):
-        if label.objectName() == 'versionBadge' or root.__class__.__name__ == 'AboutDialog':
+        if label.objectName() in ('versionBadge', 'modeBadgeLabel', 'temperatureUnitLabel') or root.__class__.__name__ == 'AboutDialog':
             continue
         text = label.text()
-        size = 18 if text == 'Dinoscreener' else 13 if text in ('Appearance', 'Behavior', 'Flip Clock', 'Rotary Clock', 'Dino Runner') else 11
+        size = 18 if text == 'Dinoscreener' else 13 if text in ('Appearance', 'Behavior', 'Flip Clock', 'Rotary Clock', 'Dino Runner', 'Ambient Mode') else 11
         label.setStyleSheet(label.styleSheet() + f"; font-family: 'Google Sans Flex'; font-size: {size}px; background: transparent;")
     for widget in root.findChildren(QWidget):
         if isinstance(widget, (QSlider, QComboBox, QCheckBox)):
@@ -288,21 +340,23 @@ def polish_controls(root, accent):
             QSlider::handle:horizontal:hover, QSlider::handle:horizontal:focus {{ border-color: #FFFFFF; background: #FFFFFF; }}
         """)
     for combo in root.findChildren(QComboBox):
-        combo.setMinimumContentsLength(10)
+        is_chime = combo.objectName() == "chimeSoundCombo"
+        combo.setMinimumContentsLength(15 if is_chime else 10)
         combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        pad_l, pad_r, drop_w = (7, 1, 15) if is_chime else (10, 24, 20)
         combo.setStyleSheet(f"""
-            QComboBox {{ background: rgba(255,255,255,0.055); color: #E8E8E8; border: 1px solid rgba(255,255,255,0.17); border-radius: 8px; padding: 4px 24px 4px 10px; font: 11px 'Google Sans Flex'; min-height: 22px; }}
+            QComboBox {{ background: rgba(255,255,255,0.055); color: #E8E8E8; border: 1px solid rgba(255,255,255,0.17); border-radius: 8px; padding: 4px {pad_r}px 4px {pad_l}px; font: 11px 'Google Sans Flex'; min-height: 22px; }}
             QComboBox:hover {{ background: rgba(255,255,255,0.09); border-color: rgba(255,255,255,0.32); }}
-            QComboBox:focus {{ border-color: #E8E8E8; }}
+            QComboBox:focus {{ border-color: #8495A8; }}
             QComboBox:disabled {{ color: #737373; background: rgba(255,255,255,0.025); border-color: rgba(255,255,255,0.08); }}
             QComboBox::down-arrow:disabled {{ image: none; }}
-            QComboBox::drop-down {{ width: 20px; border: none; }}
+            QComboBox::drop-down {{ width: {drop_w}px; border: none; }}
             QComboBox::down-arrow {{ image: url("{get_or_create_chevron_icon()}"); width: 10px; height: 10px; }}
             QComboBox QAbstractItemView {{ background: #242424; color: #F2F2F2; selection-background-color: {accent}; selection-color: {ink}; border: 1px solid #555555; padding: 6px; }}
         """)
     excluded = set(getattr(getattr(root, 'mode_capsule', None), 'mode_buttons', []))
     for button in root.findChildren(QPushButton):
-        if button in excluded or isinstance(button, ColorSwatch):
+        if button in excluded or isinstance(button, ColorSwatch) or button.objectName() in ("orbSpeedSegment", "updateBadgeBtn"):
             continue
         button_accent = MATERIAL['primary']
         ink, hover, pressed = get_color_variants(button_accent)
@@ -311,8 +365,8 @@ def polish_controls(root, accent):
         icon = action_icon(button.text(), ink if primary else MATERIAL['primary'])
         if not icon.isNull():
             button.setIcon(icon)
-            button.setIconSize(QSize(14,14))
-        if button.maximumHeight() >= 28:
+            button.setIconSize(QSize(16, 16))
+        if button.minimumHeight() < 28 <= button.maximumHeight():
             button.setMinimumHeight(28)
         radius = 8
         button._material_surface = (primary, destructive, radius)
@@ -367,21 +421,45 @@ class ColorSwatch(QPushButton):
         self.color = QColor(color)
         self.setCheckable(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._ring_anim = QVariantAnimation(self)
+        self._ring_anim.setDuration(150)
+        self._ring_anim.setEasingCurve(QEasingCurve.Type.OutBack)
+        self._ring_anim.valueChanged.connect(lambda _: self.update())
+        self.toggled.connect(self._animate_ring)
+
+    def _animate_ring(self, checked):
+        self._ring_anim.stop()
+        if self.isVisible():
+            self._ring_anim.setStartValue(0.0 if checked else 1.0)
+            self._ring_anim.setEndValue(1.0 if checked else 0.0)
+            self._ring_anim.start()
+        else:
+            self.update()
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         center = QRectF(self.rect()).center()
-        ring_radius = min(self.width(), self.height())/2 - 2
+        ring_radius = min(self.width(), self.height()) / 2 - 2.25
+        running = self._ring_anim.state() == QVariantAnimation.State.Running
+        ring_anim_val = float(self._ring_anim.currentValue()) if running else 0.0
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(self.color)
-        painter.drawEllipse(center, 8, 8)
+        dot_r = 7.0 + (0.5 * ring_anim_val if running else 0.45 if self.underMouse() and not self.isChecked() else 0.0)
+        painter.drawEllipse(center, dot_r, dot_r)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        if self.isChecked() or self.hasFocus():
-            painter.setPen(QPen(QColor('#F5F5F5'), 1.5))
+        if self.isChecked():
+            progress = ring_anim_val if running else 1.0
+            r = ring_radius * (0.82 + 0.18 * progress)
+            col = QColor('#FFFFFF')
+            col.setAlpha(int(240 * max(0.0, min(1.0, progress))))
+            painter.setPen(QPen(col, 1.75))
+            painter.drawEllipse(center, r, r)
+        elif self.hasFocus():
+            painter.setPen(QPen(QColor('#DCE5EE'), 1.5))
             painter.drawEllipse(center, ring_radius, ring_radius)
         elif self.underMouse():
-            painter.setPen(QPen(QColor(255,255,255,120), 1))
+            painter.setPen(QPen(QColor(255, 255, 255, 130), 1.2))
             painter.drawEllipse(center, ring_radius, ring_radius)
         painter.end()
 
@@ -391,6 +469,21 @@ class VectorCheckBox(QCheckBox):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._accent = QColor("#D0D0D0")
+
+        self.slide = QVariantAnimation(self)
+        self.slide.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self.slide.valueChanged.connect(lambda _: self.update())
+        self.toggled.connect(self.animate_thumb)
+
+    def animate_thumb(self, checked):
+        target = float(checked)
+        start = self.slide.currentValue() if self.slide.state() == QVariantAnimation.State.Running else 1.0 - target
+        self.slide.stop()
+        if self.isVisible() and start != target:
+            self.slide.setDuration(max(60, round(155 * abs(target - start))))
+            self.slide.setStartValue(start)
+            self.slide.setEndValue(target)
+            self.slide.start()
 
     def hitButton(self, point):
         return self.rect().contains(point)
@@ -408,17 +501,23 @@ class VectorCheckBox(QCheckBox):
         if not self.isEnabled():
             painter.setOpacity(0.38)
         checked = self.isChecked()
-        painter.setPen(QPen(QColor('#C3D0E1' if checked else MATERIAL['outline']), 1.4))
-        painter.setBrush(QColor('#C3D0E1' if checked else '#303840'))
+        progress = float(checked)
+        if self.slide.state() == QVariantAnimation.State.Running and self.slide.endValue() == progress:
+            progress = self.slide.currentValue()
+        def tint(off, on):
+            a, b = QColor(off), QColor(on)
+            return QColor.fromRgbF(*(x + (y-x)*progress for x, y in zip(a.getRgbF(), b.getRgbF())))
+        painter.setPen(Qt.PenStyle.NoPen if not self.isEnabled() and checked else QPen(tint(MATERIAL['outline'], '#C3D0E1'), 1.4))
+        painter.setBrush(tint('#303840', '#C3D0E1'))
         painter.drawRoundedRect(rect, rect.height()/2, rect.height()/2)
-        radius = 6.5 if checked else 5.0
-        center = QPointF(rect.right()-9 if checked else rect.left()+9, rect.center().y())
-        if self.underMouse() or self.hasFocus():
+        radius = 5.0 + 1.5 * progress
+        center = QPointF(rect.left() + 9 + (rect.width()-18)*progress, rect.center().y())
+        if self.isEnabled() and (self.underMouse() or self.hasFocus()):
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(146,164,184,45))
             painter.drawEllipse(center,11,11)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(MATERIAL['on_primary'] if checked else '#C6CDD4'))
+        painter.setBrush(tint('#C6CDD4', MATERIAL['on_primary']))
         painter.drawEllipse(center,radius,radius)
         if self.hasFocus() and self.testAttribute(Qt.WidgetAttribute.WA_KeyboardFocusChange):
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -438,33 +537,195 @@ class LockExitSwitch(VectorCheckBox):
         bubble.deleteLater()
 
 
+class PercentageField(QLineEdit):
+    def __init__(self, slider: QSlider, name: str):
+        super().__init__()
+        self.slider = slider
+        self.setAccessibleName(name + " percentage")
+        self.setToolTip("Enter a percentage. Enter to confirm, Esc to cancel.")
+        self.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.setFixedSize(45, 23)
+        self.setValidator(QIntValidator(0, 999, self))
+        self.setStyleSheet("""
+            QLineEdit { background: transparent; color: #D0D0D0; border: 1px solid transparent;
+                border-radius: 5px; padding: 0 3px; font: 600 11px 'Google Sans Flex'; }
+            QLineEdit:hover { border-color: #535A63; }
+            QLineEdit:focus { background: #24292E; border-color: #92A4B8; }
+            QLineEdit:disabled { color: #858585; }
+        """)
+        self.setText(f"{slider.value()}%")
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self.setText(str(self.slider.value()))
+        self.selectAll()
+
+    def mousePressEvent(self, event):
+        super().mousePressEvent(event)
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        self.selectAll()
+
+    def commit(self):
+        raw = self.text()
+        if raw.isdecimal():
+            self.slider.setValue(min(self.slider.maximum(), max(self.slider.minimum(), int(raw))))
+        self.setText(f"{self.slider.value()}%")
+
+    def focusOutEvent(self, event):
+        self.commit()
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Escape):
+            if event.key() == Qt.Key.Key_Escape:
+                self.setText(str(self.slider.value()))
+            self.clearFocus()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
+class ModeArrowKey(QLabel):
+    def __init__(self, up: bool):
+        super().__init__()
+        self.up = up
+        self.setAccessibleName("Up arrow" if up else "Down arrow")
+        self.setFixedSize(22, 20)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(QColor("#24282C"))
+        painter.setPen(QPen(QColor("#535A63"), 1))
+        painter.drawRoundedRect(QRectF(0.5, 0.5, self.width()-1, self.height()-1), 5, 5)
+        painter.translate(self.width()/2, self.height()/2)
+        if not self.up:
+            painter.rotate(180)
+        painter.setPen(QPen(QColor("#C3D0E1"), 1.5, Qt.PenStyle.SolidLine,
+                            Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        arrow = QPainterPath(QPointF(-3.3, -0.3))
+        arrow.lineTo(0, -3.6)
+        arrow.lineTo(3.3, -0.3)
+        arrow.moveTo(0, -3.6)
+        arrow.lineTo(0, 3.6)
+        painter.drawPath(arrow)
+        painter.end()
+
+
+def shortcut_keycap(text: str) -> QLabel:
+    key = QLabel(text)
+    key.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    key.setStyleSheet("color: #C3D0E1; border: 1px solid #535A63; border-radius: 4px;")
+    key.setFixedSize(max(21, key.fontMetrics().horizontalAdvance(text) + 10), 20)
+    return key
+
+
+class LockConfirmButton(QPushButton):
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.translate(QRectF(self.rect()).center())
+        painter.setPen(QPen(QColor("#EDF2F6"), 1.7, Qt.PenStyle.SolidLine,
+                            Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        mark = QPainterPath(QPointF(-5, 0))
+        mark.lineTo(-1.5, 3.5)
+        mark.lineTo(5, -3.5)
+        painter.drawPath(mark)
+
+
 class LockNotice(QDialog):
-    message = "IMPORTANT! When the screen saver is active, press Ctrl+Z to exit screensaver. OR You might be stuck forever :(!!"
 
     def __init__(self, switch):
         super().__init__(switch.window(), Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAccessibleName("Confirm Lock on exit")
         self.setStyleSheet("QDialog { background: transparent; } QLabel { background: transparent; color: #EAF0F5; }")
-        self.anchor = switch.mapToGlobal(QPoint(16, switch.height()//2))
         area = switch.screen().availableGeometry()
+        self.setGeometry(area)
+        self.bubble = LockNoticeBubble(self, switch, area)
+        self.bubble.confirm.setFocus()
+        self._fade_anim = QVariantAnimation(self)
+        self._fade_anim.setDuration(140)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._fade_anim.setStartValue(0.0)
+        self._fade_anim.setEndValue(1.0)
+        self._fade_anim.valueChanged.connect(lambda v: self.setWindowOpacity(float(v)))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.setWindowOpacity(0.0)
+        self._fade_anim.stop()
+        self._fade_anim.start()
+
+    def paintEvent(self, event):
+        # Windows passes clicks through fully transparent pixels of layered windows.
+        painter = QPainter(self)
+        painter.fillRect(event.rect(), QColor(0, 0, 0, 1))
+
+    def mousePressEvent(self, event):
+        if not self.bubble.geometry().contains(event.position().toPoint()):
+            self.bubble.pulse.stop()
+            self.bubble.pulse.start()
+        event.accept()
+
+
+class LockNoticeBubble(QWidget):
+    def __init__(self, dialog, switch, area):
+        super().__init__(dialog)
+        self.anchor = switch.mapToGlobal(QPoint(16, switch.height()//2))
         self.above = self.anchor.y()-area.top() > 150
         row = QHBoxLayout(self)
         row.setContentsMargins(14, 12 if self.above else 22, 10, 22 if self.above else 12)
-        label = QLabel(self.message)
-        label.setWordWrap(True)
-        label.setFixedWidth(224)
-        row.addWidget(label)
+        row.setSpacing(10)
+        copy = QVBoxLayout()
+        copy.setSpacing(5)
+        heading = QLabel("Lock on exit")
+        heading.setStyleSheet("font: 600 14px 'Google Sans Flex'; color: #EDF2F6;")
+        copy.addWidget(heading)
+        label = QLabel("While the screensaver is active,")
+        label.setStyleSheet("font: 13px 'Google Sans Flex'; color: #D4DFE8;")
+        copy.addWidget(label)
+        shortcut = QHBoxLayout()
+        shortcut.setSpacing(5)
+        for text in ("press", "Ctrl", "+", "Z", "to exit."):
+            item = QLabel(text)
+            item.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            if text in ("Ctrl", "Z"):
+                item.setFixedSize(34 if text == "Ctrl" else 24, 23)
+                item.setStyleSheet("font: 600 12px 'Google Sans Flex'; color: #D4DFE8; background: #293139;"
+                                   "border: 1px solid #53606B; border-radius: 5px; padding: 0;")
+            else:
+                item.setStyleSheet("font: 13px 'Google Sans Flex'; color: #D4DFE8;")
+            shortcut.addWidget(item, 0, Qt.AlignmentFlag.AlignVCenter)
+        shortcut.addStretch()
+        copy.addLayout(shortcut)
+        row.addLayout(copy)
         close = QPushButton("×")
-        close.setAccessibleName("Acknowledge warning and enable Lock on exit")
-        close.setFixedSize(24,24)
-        close.clicked.connect(self.accept)
-        row.addWidget(close, 0, Qt.AlignmentFlag.AlignTop)
+        close.setAccessibleName("Cancel Lock on exit")
+        close.setToolTip("Cancel")
+        close.setAutoDefault(False)
+        close.clicked.connect(dialog.reject)
+        self.confirm = LockConfirmButton()
+        self.confirm.setAccessibleName("Enable Lock on exit")
+        self.confirm.setToolTip("Enable Lock on exit")
+        self.confirm.clicked.connect(dialog.accept)
+        self.confirm.setDefault(True)
+        actions = QVBoxLayout()
+        actions.setSpacing(5)
+        for button in (close, self.confirm):
+            button.setFixedSize(26, 26)
+            button.setStyleSheet("QPushButton { background: #313A42; color: #EDF2F6; border: 1px solid #677581; border-radius: 7px; font-size: 16px; padding: 0; }"
+                                 "QPushButton:hover, QPushButton:focus { border-color: #C3D0E1; }")
+            actions.addWidget(button)
+        actions.addStretch()
+        row.addLayout(actions)
         self.setFixedSize(row.sizeHint())
         x = min(max(area.left(), self.anchor.x()-36), area.right()-self.width()+1)
         y = self.anchor.y()-switch.height()//2-self.height() if self.above else self.anchor.y()+switch.height()//2
         self.tip = max(13,min(self.width()-13,self.anchor.x()-x))
-        self.move(x,y)
+        self.move(x-area.left(), y-area.top())
         self.pulse = QVariantAnimation(self)
         self.pulse.setDuration(600)
         self.pulse.setStartValue(0.0)
@@ -479,7 +740,7 @@ class LockNotice(QDialog):
         top = 1 if self.above else 11
         bottom = self.height()-(11 if self.above else 1)
         body = QPainterPath()
-        body.addRoundedRect(QRectF(1,top,self.width()-2,bottom-top),5,5)
+        body.addRoundedRect(QRectF(1,top,self.width()-2,bottom-top),10,10)
         side = bottom if self.above else top
         arrow = QPainterPath()
         arrow.moveTo(self.tip-8,side)
@@ -487,22 +748,407 @@ class LockNotice(QDialog):
         arrow.lineTo(self.tip+8,side)
         arrow.closeSubpath()
         p.setBrush(QColor('#222930'))
-        p.setPen(QPen(QColor('#92A4B8').lighter(100+round(45*(self.pulse.currentValue() or 0))),2))
+        p.setPen(QPen(QColor('#92A4B8').lighter(100+round(35*(self.pulse.currentValue() or 0))),1.25))
         p.drawPath(body.united(arrow))
         p.end()
 
 
-APP_VERSION = "v6.2"
+APP_VERSION = "v6.3"
 APP_NAME = "Dinoscreener"
 APP_AUTHOR = "Kushal Arvind"
 APP_GITHUB_REPO = "kushalarvindo/dinoscreener"
 APP_GITHUB_URL = "https://github.com/kushalarvindo/dinoscreener"
 
 SPRITE_B64 = 'iVBORw0KGgoAAAANSUhEUgAABNEAAABECAAAAACKI/xBAAAAAnRSTlMAAHaTzTgAAAoOSURBVHgB7J1bdqS4FkSDu7gPTYSh2AOATw1Pn6kBVA2FieiTrlesq6po8lgt0pj02b06E58HlRhXOCQBBcdxHMdxHOfDMeA7BfcIOI4VwISDKQhvK0O4H9iAobeFZSx8WIK0dqz4ztQRg1XdECNfX/CTGUDmNjJDP6MzuMnKKsQ0Y+Amyxnirurmx1KghAvWXoARAErEPUpAB/KzvK6YcAIl8lD2AtsCbENPS1XGwqMTSnvHhNOYgBV3mKlklKDqPUshMUIzsuzlOXFGW9AQS0C/lv/QMWrahOMoiKZL41HyUCRAdcKyDR0tVRkLD0+oV7Q7yLofm6w6rKbdrmNUL6NOyapMtGcUuixZ2WSHbsl+M97BoUX8TrpyrfGbJJ+saBQ0W9I6jnxF/ZO+4nqo66GQneo325keUjth7bFpX38MO6lbM+ZMaeOYETISzYzN9Wiy7shuyj4dI96JSQXuOMSlWcqkgQ2DSlVdUSIbWbVs2vJ41CvadDs0jTE63Y9NWO26r3x9MU3AzDGk1mQWZu2Bht6VaPzEXrl21gjyZRXNPnKFI8+TJnRKLEED24JNpaqqKBGx/C5oWLSlBR0+Pp4J5yM27YVydp8sX4p+SUGe661TuWE5Y78dtcDSX3u+oqWINjLmRm+wTsBUJWpK06pKaXZpJdbmhoH/LcByq6Rq+LMC+7Dl+OFjvzj2ObRJY/tOa1r/uUvDy9d9QaPz4utMP6ZDysxsPeScf3yly6bOfRbcemtPYESvpAn20GSS0efVKOGc4aNQgojj1ZnzvTEnkxqzOVfGllP3y9qnZ0S3pM2mK5jMwQcpiMb1ZVqdkBANl1aCFbBbdOR6Pvwgtjiu9vkx60jrXNpq15E8ywhz/2tbzGQQwQ4b59Zfe7aipVrSEhCP8mZG1UlzZ20tOgw9Hw6hrzCLZiyObqCkVauZFC0OPL8nqUrk/zHN1gopOfkzngH3fv8SQau20jtMQ09VUSmxQUS1OsZSDAWSwKNFq5SylzA6PhFf+Oo4x3m0pEuYKXb4s5WLAAaT1lwfc3Kr6CDZ6JD6hrUCWVhmjHFrzNk17pxWjdGl/Yi9AuBrBqAbusmvGNNCyWpbhvPU82j1aDMi9Q04p8aLaQtiw7plXZ0A7TwDSojO/GsCiAnE6qAGhg45/eAu7csrunGcEUpEN5NsXYDlUY6Mie67UGPTPiiO1xl0vgLYvXt83glmvkux7ke6WdGzz7mKmiSQM2ufmPEoQUv9d2fu3jEazGqc79JUQjRxghoZT9FoiJnjzvbYtDJGOXOcoxUt4hMybAucE3nloJPOSJh5v6cm8gwFWrnn72aj1txnvR+5RrzoXy8kBOAStWBtw/foGvd1NnyX+h2a+LXQUH2XKAFT0uLpi9byzXg2vrzy9Z6eAZmqIUnHoaJ9PlIofwaAYQMWu6XituAE6vWBgifhla/Xp3ClqjpFESRdt5Z+WCIkQ68vHNBAXysZH3CmuufhInRurCagvLk6QNXpbwMDNvouu+Vn/fLeVo3rA084PzAYiwDtzB1jIB3Jmvuc0YqzQRk6W0d8LhIQ9gPkNhSpEGjr2HKW4XyOuznthx/M+8V/W5+7/vRZ9yARQ4L5a18IIBetJbN18/oGYNjRHwyHt6qiJSj9R25zZ55M7Uiq6u3qglDF2KmBCqqTVqhNO0bQSp+gxRJkV9fi68uP/z8TzgYd3tyw9bQOqBUtpmdd9wwlGoGKGzDstMR7LR1EtENp582d1z5jL3yGrc79y83pSsbBZHquNluXZd5DfteKbbhaLc+Ongp1tUslUUvDve1drSPuSFoE2o/8AIL6rspChrbqZkkb0N5yhNa2E3B95Bm2vN+8m/me3lE9WaGp3LbPPDc/u9VZoJFbZ+uoCvaMhAJEDTS2xOO/Tdzp+Xs6C3mG7fXhnXlR4gnx4rXU7dma/FTl0YS29beOjztTx6NOUF2aVrNEe/bZa4m6+nmuEJUAbnFP15xH+/7fHU/FYG6LG+SmVL5bmnFZ/Ho0J4WP4NK4KMCtS7u0p/Bo9ngnXbfWXnVu/DcNdGf9rRgfeab6sWfR1KXZ1Z0kY7+l3rIToQCImiD2U9y4FepFaHm44jpJjDTGlOmfxVbGHMc92nkEW/PrrRSKJiqjF4CiHaqBNqEuLPxDLsGL/+xcvFavbLph6W89TdHCw5wZCW2zXggfe4Sqcc2oBhYYSAc+EY4zGhM5/teid0osBSaaBC3F/vPAjvpxsdDx5Dp1jjsnI7Y+95hT5z+erpZkzB/dpY2wJS0FPfLH0/wsj/AhJS0FJuTaWOPbHWFbN/9VdCUSwtPW5g81j2aMZULDkbtLE+GSBKOCdGiCURtVTXFpp7KCuEtzl3braVVFQ+g/8n6eQil/X24MmjAIe+oYJNqwK2M8uU5mXc8652rXOY6vdZ6NvdyoiXZ1jBqNcC7o0tKVaw2XlltdGs0VUwsYGTpbxwPO1JXcU7gTGLYfrx0tx6tjsW/PsjHd14p2l+YOzXGPdirBDAwdLe9sAf54IEh86zLA2qQj64SGYp9EM674Dk9Rqy4tY58B2MRqVRZOIr2t44FnymfRzlyJSOHBLg2rOzSnn5vxjI3O1hHXxyVNb8zqt2mNi6OrGzR9egPfH1QLREQgFSDs17Ky/zOoS+O7wVJNfN1axjh108L93G8dH3umelx7gGMTCuLbbfJEQZEYha6KGTbN9l2r+zNn2xkwLnzorNWqsLVP0eaGXMZ74pLWDNXLL0N7+GRnAmdqwgNqE4O7tQkREQmp+zMoudWlATcMaIRN28ErA5nv9pF/6PtEnak/1r8H53lRR6bcfuYe0DrCcZxL3vdk19PHBZQz73u6AT0ODZWGbTAY33Ud0nEcZ3hg64gmZjiO81YiCkK1dXytBauO/wwzsmxBqc3VIhP6DVNw5FhFywDS24/cKeHRCdLfoTiO3zMw58+uYUX/HYD2BLETinY4Z5Bk6+jaFo79DFm3LG4Q+pr6r97I5pH7pRsllgiQUEJ7QsSRCdN2aYfjuEczNDnollPLSKm/7EhQ6pgQ2yUKpx3OaQTZOra2gf7P0M/Q3+ScTJlLX6KgECb49h02lFLudPzVzn0lNQwEURQdrfGuc9anX34AIzk21c/xHjLYCo/JU2W1kLTm/7BeP7kkSZIkZbj0JhHZgDdAg5UeAA6f9f8Ar//eMZqUxs8ggs7BhAEarPQAsPm+hwFus4SnG6Mx3pI0xwEX/syoMMDteO0x17QlCd5m/CbX0STs9m3RDggXBLpKWv5S83eSF787y1Wd5apuCcXDHFu0HL1wPGbhz6lL2WL2VYrtE6NPZW7usXAEy1WZ5epGInCMMLhTBsCQ5erTyhXVlAASQROIjO0FvHBFh+evzparEMvVsp8XMGZ5HuHL3cZGzpu884kxZtN/1HLVynL1uiRJkvQFUg1OaKSaqSkAAAAASUVORK5CYII='
+def write_json_atomic(path, payload, indent=None):
+    dir_name = os.path.dirname(os.path.abspath(path))
+    if dir_name:
+        os.makedirs(dir_name, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".dinoscreener_", suffix=".tmp", dir=dir_name or None)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=indent)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+class WindowsPowerStatus(ctypes.Structure):
+    _fields_ = [
+        ("ACLineStatus", ctypes.c_ubyte),
+        ("BatteryFlag", ctypes.c_ubyte),
+        ("BatteryLifePercent", ctypes.c_ubyte),
+        ("SystemStatusFlag", ctypes.c_ubyte),
+        ("BatteryLifeTime", ctypes.c_uint32),
+        ("BatteryFullLifeTime", ctypes.c_uint32),
+    ]
+
+
+def read_battery_status():
+    if sys.platform == "win32":
+        status = WindowsPowerStatus()
+        if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(status)):
+            return None
+        percent = status.BatteryLifePercent
+        if status.BatteryFlag == 128 or percent > 100:
+            return None
+        charging = status.BatteryFlag != 255 and bool(status.BatteryFlag & 8)
+        return percent, charging, status.SystemStatusFlag == 1
+
+    if sys.platform.startswith("linux"):
+        for battery in sorted(Path("/sys/class/power_supply").glob("BAT*")):
+            try:
+                percent = int((battery / "capacity").read_text().strip())
+            except (OSError, ValueError):
+                continue
+            if 0 <= percent <= 100:
+                try:
+                    charging = (battery / "status").read_text().strip().lower() == "charging"
+                except OSError:
+                    charging = False
+                return percent, charging, False
+    return None
+
+
+UPDATE_CHECK_INTERVAL_S = 7 * 86400
+
+
+def is_on_ac_power():
+    """Return True when plugged into AC power or running on a desktop without a battery."""
+    if sys.platform == "win32":
+        status = WindowsPowerStatus()
+        if not ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(status)):
+            return False
+        return status.ACLineStatus != 0
+    if sys.platform.startswith("linux"):
+        supply_root = Path("/sys/class/power_supply")
+        if not supply_root.exists():
+            return True
+        bats = sorted(supply_root.glob("BAT*"))
+        if not bats:
+            return True
+        for node in sorted(supply_root.iterdir()):
+            try:
+                supply_type = (node / "type").read_text().strip().lower()
+            except OSError:
+                continue
+            if supply_type == "mains":
+                try:
+                    if (node / "online").read_text().strip() == "1":
+                        return True
+                except OSError:
+                    pass
+        for bat in bats:
+            try:
+                state = (bat / "status").read_text().strip().lower()
+            except OSError:
+                continue
+            if state == "discharging":
+                return False
+            if state in ("charging", "full", "not charging"):
+                return True
+        return True
+    return True
+
+
+def should_run_idle_update_check(config, now=None):
+    """Gate screensaver update checks to once every 7 days while on AC/desktop power."""
+    current = time.time() if now is None else float(now)
+    try:
+        last_check = float((config or {}).get("last_update_check") or 0.0)
+    except (TypeError, ValueError):
+        last_check = 0.0
+    if (current - last_check) < UPDATE_CHECK_INTERVAL_S:
+        return False
+    return is_on_ac_power()
+
+
+def format_release_notes(body, max_lines=4):
+    """Strip GitHub markdown noise into a compact HTML snippet for About update cards."""
+    if not body:
+        return ""
+    lines = []
+    for raw in body.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("<!--", "---", "***", "___")):
+            continue
+        if re.match(r"^(?:[-*+•]\s*)?\*\*Full Changelog\*\*:?\s+https?://", line, re.IGNORECASE):
+            continue
+        line = re.sub(r"^#{1,6}\s+", "", line)
+        line = re.sub(r"!\[[^\]]*\]\([^)]+\)", "", line)
+        line = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line)
+        line = re.sub(r"<[^>]+>", "", line)
+        line = re.sub(r"[*_`]{1,3}", "", line)
+        line = re.sub(r"^[-*+•]\s+", "• ", line).strip()
+        if not line or line == "•":
+            continue
+        if len(line) > 96:
+            line = line[:93].rstrip() + "…"
+        lines.append(line)
+        if len(lines) >= max_lines:
+            break
+    if not lines:
+        return ""
+    items_html = "<br>".join(html.escape(item) for item in lines)
+    return (
+        '<div style="color:#8FA0B3; font-size:9.5px; font-weight:700; '
+        'letter-spacing:0.6px; margin-bottom:4px;">WHAT\'S NEW</div>'
+        f'<div style="color:#C8D3DF; font-size:11px; line-height:1.45;">{items_html}</div>'
+    )
+
+
+def sanitize_desktop_config(defaults, loaded):
+    """Merge loaded JSON onto defaults while enforcing expected types and bounds."""
+    out = dict(defaults)
+    if not isinstance(loaded, dict):
+        return out
+    for key, val in loaded.items():
+        if key not in out:
+            out[key] = val
+            continue
+        default_val = out[key]
+        if key == "clock_scales":
+            if isinstance(val, dict):
+                cleaned = dict(default_val)
+                for mk, mv in val.items():
+                    if isinstance(mv, (int, float)) and not isinstance(mv, bool):
+                        cleaned[str(mk)] = max(0.15, min(0.95, float(mv)))
+                out[key] = cleaned
+        elif key == "leading_zeros":
+            if isinstance(val, dict):
+                cleaned = dict(default_val)
+                for mk, mv in val.items():
+                    if isinstance(mv, bool):
+                        cleaned[str(mk)] = mv
+                out[key] = cleaned
+            elif isinstance(val, bool):
+                out[key] = {k: val for k in default_val}
+        elif isinstance(default_val, bool):
+            if isinstance(val, bool):
+                out[key] = val
+        elif isinstance(default_val, int):
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                iv = int(val)
+                if key == "brightness":
+                    iv = max(10, min(100, iv))
+                elif key == "chime_volume":
+                    iv = max(5, min(100, iv))
+                elif key in ("clock_style", "last_clock_style"):
+                    iv = iv if 0 <= iv < len(MODE_NAMES) else default_val
+                out[key] = iv
+        elif isinstance(default_val, float):
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                out[key] = float(val)
+        elif isinstance(default_val, str):
+            if isinstance(val, str):
+                out[key] = val
+    return out
+
+
+def get_app_config_dir():
+    if sys.platform.startswith("linux"):
+        return os.path.join(os.environ.get('XDG_CONFIG_HOME', os.path.expanduser('~/.config')), 'dinoscreener')
+    return os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), 'Dinoscreener')
+
+
+def show_update_toast(latest_tag):
+    """Fire a detached clickable OS notification after exiting /s cleanly."""
+    if not latest_tag:
+        return
+    title = "Dinoscreener update available"
+    message = f"{latest_tag} is ready — click to open Settings & install."
+    if getattr(sys, "frozen", False):
+        launch_exe = sys.executable
+        launch_arg = "/c"
+    else:
+        launch_exe = sys.executable
+        launch_arg = f'"{os.path.abspath(__file__)}" /c'
+
+    if sys.platform == "win32":
+        ps_title = title.replace("'", "''")
+        ps_msg = message.replace("'", "''")
+        ps_exe = launch_exe.replace("'", "''")
+        ps_arg = launch_arg.replace("'", "''")
+        ps_script = (
+            f"$t = '{ps_title}'; $m = '{ps_msg}'; $exe = '{ps_exe}'; $arg = '{ps_arg}';\n"
+            "try {\n"
+            "  Add-Type -AssemblyName System.Windows.Forms, System.Drawing;\n"
+            "  $n = New-Object System.Windows.Forms.NotifyIcon;\n"
+            "  try { $n.Icon = [System.Drawing.Icon]::ExtractAssociatedIcon($exe) } catch {}\n"
+            "  if ($null -eq $n.Icon) { $n.Icon = [System.Drawing.SystemIcons]::Information }\n"
+            "  $n.Text = 'Dinoscreener';\n"
+            "  $n.Visible = $true;\n"
+            "  $n.add_BalloonTipClicked({\n"
+            "    try { Start-Process -FilePath $exe -ArgumentList $arg } catch {}\n"
+            "    [System.Windows.Forms.Application]::ExitThread();\n"
+            "  });\n"
+            "  $n.add_BalloonTipClosed({ [System.Windows.Forms.Application]::ExitThread() });\n"
+            "  $timer = New-Object System.Windows.Forms.Timer;\n"
+            "  $timer.Interval = 8000;\n"
+            "  $timer.add_Tick({ $timer.Stop(); [System.Windows.Forms.Application]::ExitThread() });\n"
+            "  $timer.Start();\n"
+            "  $n.ShowBalloonTip(7000, $t, $m, [System.Windows.Forms.ToolTipIcon]::Info);\n"
+            "  [System.Windows.Forms.Application]::Run();\n"
+            "  $n.Visible = $false;\n"
+            "  $n.Dispose();\n"
+            "} catch {}\n"
+        )
+        encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        try:
+            subprocess.Popen(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=flags,
+            )
+        except OSError:
+            pass
+    elif sys.platform.startswith("linux"):
+        notify = shutil.which("notify-send")
+        if notify:
+            launch_cmd = [sys.executable, "/c"] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__), "/c"]
+            try:
+                subprocess.Popen(
+                    [sys.executable, "-c",
+                     "import subprocess, sys; "
+                     "r = subprocess.run([sys.argv[1], '-a', sys.argv[2], '--action=open=Open Settings', sys.argv[3], sys.argv[4]], capture_output=True, text=True); "
+                     "(subprocess.run([sys.argv[1], '-a', sys.argv[2], sys.argv[3], sys.argv[4]]) if r.returncode != 0 else None); "
+                     "(subprocess.Popen(sys.argv[5:]) if 'open' in (r.stdout or '').split() else None)",
+                     notify, APP_NAME, title, message, *launch_cmd],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError:
+                pass
+
+
+def perform_idle_update_check(config_path, config, state, fetch_fn=None):
+    """Run one quiet release check during /s without mutating the live canvas."""
+    try:
+        meta = {}
+        with state["lock"]:
+            etag = config.get("update_etag", "")
+        fetcher = fetch_fn or UpdateCheckerWorker.fetch_release
+        has_update, latest_tag, _body, _url = fetcher(etag=etag, meta=meta)
+        with state["lock"]:
+            config["last_update_check"] = time.time()
+            if meta.get("etag"):
+                config["update_etag"] = meta["etag"]
+            write_json_atomic(config_path, config, indent=4)
+            if has_update and latest_tag and latest_tag != config.get("last_notified_tag", ""):
+                state["pending_toast"] = latest_tag
+    except Exception:
+        pass
+
+
+def flush_idle_update_toast(config_path, config, state, toast_fn=None):
+    """Emit at most one OS update notification per release once /s exits."""
+    pending_tag = ""
+    with state["lock"]:
+        candidate = state.get("pending_toast", "")
+        if candidate and candidate != config.get("last_notified_tag", ""):
+            pending_tag = candidate
+            config["last_notified_tag"] = pending_tag
+            try:
+                write_json_atomic(config_path, config, indent=4)
+            except OSError:
+                pass
+    if pending_tag:
+        (toast_fn or show_update_toast)(pending_tag)
+
+
+MODE_NAMES = ("Flip Clock", "Rotary Clock", "Dino Runner", "Ambient Mode")
+AMBIENT_ONLY = 3
+ORB_PALETTES = {
+    "Deep Blue": ("#0c77ff", "#0038ff", "#4138d2"),
+    "Aurora Mint": ("#42d8bc", "#158e8b", "#3773ba"),
+    "Warm Ember": ("#ff9d64", "#db4832", "#a74371"),
+}
+ORB_SPEEDS = {"Slow": 0.5, "Gentle": 1.0, "Lively": 1.5}
+RAINBOW_PERIODS = {"Slow": 144.0, "Gentle": 96.0, "Lively": 64.0}
+RAINBOW_SPEED_LABELS = {"Slow": "Gradual", "Gentle": "Smooth", "Lively": "Vivid"}
+RAINBOW_PALETTES = tuple(tuple(QColor(color) for color in palette) for palette in (
+    ("#8ea9de", "#6f77be", "#a891ce"),  # Periwinkle
+    ("#b19bd5", "#876db4", "#cc9cc4"),  # Lavender
+    ("#d5a2b5", "#ad789a", "#d6a992"),  # Rose
+    ("#dcb792", "#b58f6f", "#d0c79c"),  # Apricot
+    ("#9ebc9a", "#6e9e8b", "#a8c5aa"),  # Sage
+    ("#8cbebc", "#6599ad", "#91abd2"),  # Sea glass
+))
+
+
+def blend_orb_palettes(source, target, amount):
+    return tuple(QColor.fromRgbF(
+        *(old_value + (new_value - old_value) * amount
+          for old_value, new_value in zip(old.getRgbF()[:3], new.getRgbF()[:3])))
+        for old, new in zip(source, target))
+
+
+class RainbowCycle:
+    def __init__(self):
+        self.phase = 0.0
+        self.started = time.monotonic()
+        self.period = RAINBOW_PERIODS["Gentle"]
+
+    def phase_at(self, now):
+        return (self.phase + (now - self.started) / self.period) % 1.0
+
+    def set_period(self, period):
+        if period != self.period:
+            now = time.monotonic()
+            self.phase = self.phase_at(now)
+            self.started = now
+            self.period = period
+
+    def colors_at(self, now):
+        position = self.phase_at(now) * len(RAINBOW_PALETTES)
+        index = int(position)
+        weight = position - index
+        eased = weight * weight * (3.0 - 2.0 * weight)
+        return blend_orb_palettes(RAINBOW_PALETTES[index],
+                                  RAINBOW_PALETTES[(index + 1) % len(RAINBOW_PALETTES)], eased)
+
+
+def orb_palette(preset, seed, accent):
+    if preset == "Rainbow":
+        return RAINBOW_PALETTES[0]
+    if preset not in (*ORB_PALETTES, "Match Theme", "Custom"):
+        preset = "Deep Blue"
+    if preset in ORB_PALETTES:
+        return tuple(QColor(color) for color in ORB_PALETTES[preset])
+    color = QColor(accent if preset == "Match Theme" else seed)
+    if not color.isValid():
+        return orb_palette("Deep Blue", "", "")
+    hue, sat, value, _ = color.getHsvF()
+    return tuple(QColor.fromHsvF((max(0, hue) + shift) % 1, sat, value * strength)
+                 for shift, strength in ((0, 1), (0.045, 0.82), (-0.045, 0.92)))
+
+
+def orb_palette_icon(colors, density):
+    swatches = QPixmap(round(32 * density), round(12 * density))
+    swatches.setDevicePixelRatio(density)
+    swatches.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(swatches)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    for index, color in enumerate(colors):
+        painter.setBrush(color)
+        painter.drawRoundedRect(QRectF(11 * index, 2, 10, 8), 3, 3)
+    painter.end()
+    return QIcon(swatches)
+
+
 class CrispAestheticFlipClock(QWidget):
-    def __init__(self, accent_color="#8F96BF", enable_win_key=False, strict_exit=False, show_info=True, preview_mode=False, brightness=100, clock_style=1, clock_scales=None, use_24hr=False, leading_zeros=None, config_path=None, full_config=None, ignore_media_keys=False, dino_font="Bungee", live_weather=False, pixel_shift=False, primary_font="", character_type="dino", custom_character_image="", show_weather=True, show_battery=True, use_fahrenheit=False, ambient_mode=False, hourly_chime=False, chime_preset="acoustic_bell", chime_volume=45, custom_chime_path="", parent=None, studio_mode=False):
+    ambient_toggled = pyqtSignal()
+
+    def __init__(self, accent_color="#8F96BF", enable_win_key=False, strict_exit=False, show_info=True, preview_mode=False, brightness=100, clock_style=1, clock_scales=None, use_24hr=False, leading_zeros=None, config_path=None, full_config=None, ignore_media_keys=False, dino_font="Bungee", live_weather=False, pixel_shift=False, primary_font="", character_type="dino", custom_character_image="", show_weather=True, show_battery=True, use_fahrenheit=False, ambient_mode=False, hourly_chime=False, chime_preset="acoustic_bell", chime_volume=45, custom_chime_path="", parent=None, studio_mode=False, flip_ambient_lock=True, flip_ambient_mode=True, target_screen=None):
         super().__init__(parent)
         self.studio_mode = studio_mode
+        self._target_screen = target_screen
         if not preview_mode:
             self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.last_pos = None
@@ -514,10 +1160,12 @@ class CrispAestheticFlipClock(QWidget):
         
         self.target_time = QTime.currentTime()
         self.old_time = self.target_time
+        self.dino_roll_started = None
         
         self.animating = False
         self.anim_progress = 0.0
-        self.time_elapsed = 0.0 
+        self.time_elapsed = 0.0
+        self.pixel_shift_epoch = time.monotonic()
         self.scale_callback = None
         self.hourly_chime = hourly_chime
         self.chime_preset = chime_preset
@@ -527,9 +1175,25 @@ class CrispAestheticFlipClock(QWidget):
         self.dino_frame_step = 0.0
         
         # States
-        self.show_bg = ambient_mode
-        self.bg_opacity = 1.0 if ambient_mode else 0.0
-        self.clock_style = clock_style
+        self.flip_ambient_mode = flip_ambient_mode
+        self.ambient_preference = ambient_mode
+        self.flip_ambient_lock = flip_ambient_lock
+        self.clock_style = clock_style if clock_style in range(len(MODE_NAMES)) else 2
+        self.last_clock_style = self.full_config.get("last_clock_style", 2)
+        if self.last_clock_style not in range(AMBIENT_ONLY):
+            self.last_clock_style = 2
+        if self.clock_style != AMBIENT_ONLY:
+            self.last_clock_style = self.clock_style
+        self.orb_rate = 1.0
+        self.orb_speed = 1.0
+        self.orb_colors = orb_palette("Deep Blue", "", "")
+        self.orb_source = self.orb_colors
+        self.orb_target = self.orb_colors
+        self.orb_blend_started = time.monotonic()
+        self.rainbow_cycle = RainbowCycle()
+        self.rainbow_active = False
+        self.set_orbs(self.full_config, accent_color, animate=False)
+        self.bg_opacity = float(self.show_bg)
         
         # Dino Game State
         self.dino_active = False
@@ -556,12 +1220,12 @@ class CrispAestheticFlipClock(QWidget):
         self.brightness = brightness
         self.use_24hr = use_24hr
         if leading_zeros is None:
-            self.leading_zeros = {"0": False, "1": False, "2": False}
+            self.leading_zeros = {"0": False, "1": True, "2": False}
         elif isinstance(leading_zeros, bool):
-            self.leading_zeros = {"0": leading_zeros, "1": leading_zeros, "2": leading_zeros}
+            self.leading_zeros = {"0": leading_zeros, "1": True, "2": leading_zeros}
         else:
-            self.leading_zeros = leading_zeros
-        self.ignore_media_keys = ignore_media_keys
+            self.leading_zeros = {"0": False, "1": True, "2": False, **leading_zeros}
+        self.ignore_media_keys = ignore_media_keys or (strict_exit and not studio_mode)
         self.dino_font = dino_font
         self.live_weather = live_weather
         self.pixel_shift = pixel_shift
@@ -585,21 +1249,24 @@ class CrispAestheticFlipClock(QWidget):
                     if families:
                         self.primary_font_family = families[0]
                         
-        self.weather_temp = 24
-        self.weather_code = 0  # 0 is clear sky
-        self.weather_loaded = False
-        
-        if getattr(self, "live_weather", False) or (getattr(self, "show_weather", True) and not self.preview_mode):
-            self.weather_thread = WeatherWorker()
-            self.weather_thread.weather_updated.connect(self.on_weather_updated)
-            self.weather_thread.start()
+        app = QApplication.instance()
+        if not hasattr(app, "_rotary_weather"):
+            app._rotary_weather = WeatherWorker(app)
+            app.aboutToQuit.connect(app._rotary_weather.wait_for_completion)
+        self.weather_service = app._rotary_weather
+
 
         
         self.sprite_pixmap = QPixmap()
         try:
             ba = QByteArray.fromBase64(SPRITE_B64.encode('utf-8'))
-            self.sprite_pixmap.loadFromData(ba)
-            image = self.sprite_pixmap.toImage()
+            image = QImage.fromData(ba)
+            if image.format() == QImage.Format.Format_Indexed8:
+                for idx, rgba in enumerate(image.colorTable()):
+                    c = QColor.fromRgba(rgba)
+                    if c.alpha() > 0 and c.red() >= 240 and c.green() >= 240 and c.blue() >= 240:
+                        image.setColor(idx, 0)
+            image = image.convertToFormat(QImage.Format.Format_ARGB32)
             image.invertPixels(QImage.InvertMode.InvertRgb)
             self.sprite_pixmap = QPixmap.fromImage(image)
         except Exception as e:
@@ -644,15 +1311,12 @@ class CrispAestheticFlipClock(QWidget):
             self.custom_char_pixmap = QPixmap()
         self.update()
         
-    def on_weather_updated(self, data):
-        self.weather_temp = data.get("temp", 0)
-        self.weather_code = data.get("code", 0)
-        self.weather_loaded = True
-        self.update()
-
     def initUI(self):
         if not self.preview_mode and not getattr(self, 'studio_mode', False):
             self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+            if getattr(self, '_target_screen', None) is not None:
+                self.setScreen(self._target_screen)
+                self.setGeometry(self._target_screen.geometry())
             self.showFullScreen()
             self.setCursor(Qt.CursorShape.BlankCursor)
             self.setMouseTracking(True)
@@ -678,21 +1342,105 @@ class CrispAestheticFlipClock(QWidget):
         self.anim_timer.start(self.target_frame_interval)
 
 
+    @property
+    def ambient_locked(self):
+        return self.clock_style == 0 and self.flip_ambient_lock
+
+    @property
+    def show_bg(self):
+        return self.clock_style == AMBIENT_ONLY or (
+            self.flip_ambient_mode if self.ambient_locked else self.ambient_preference
+        )
+
+    def select_style(self, style):
+        if style != self.clock_style and self.isVisible():
+            self._mode_fade_started = time.monotonic()
+            self._mode_slide_dir = 1 if style > self.clock_style else -1
+        if style != AMBIENT_ONLY:
+            self.last_clock_style = style
+        self.clock_style = style
+
+    def set_orbs(self, config, accent, animate=True):
+        self.orb_speed = ORB_SPEEDS.get(config.get("orb_speed"), 1.0)
+        palette = config.get("orb_palette", "Deep Blue")
+        was_rainbow = self.rainbow_active
+        self.rainbow_active = palette == "Rainbow"
+        self.rainbow_cycle.set_period(RAINBOW_PERIODS.get(config.get("orb_change_speed"), 96.0))
+        now = time.monotonic()
+        target = (self.rainbow_cycle.colors_at(now) if self.rainbow_active else
+                  orb_palette(palette, config.get("orb_custom", "#7467dd"), accent))
+        if not animate:
+            self.orb_colors = self.orb_source = self.orb_target = target
+            self.orb_blend_started = now - 0.32
+        elif was_rainbow != self.rainbow_active or (not self.rainbow_active and self.orb_target != target):
+            self.orb_source = self.orb_colors
+            self.orb_target = target
+            self.orb_blend_started = now
+
+    def update_orb_colors(self):
+        if not self.rainbow_active and self.orb_colors == self.orb_target:
+            return
+        now = time.monotonic()
+        target = self.rainbow_cycle.colors_at(now) if self.rainbow_active else self.orb_target
+        amount = min(1.0, (now - self.orb_blend_started) / 0.32)
+        self.orb_colors = target if amount == 1.0 else blend_orb_palettes(self.orb_source, target, amount)
+
+
+    def toggle_ambient(self):
+        if self.clock_style == AMBIENT_ONLY:
+            self.select_style(self.last_clock_style)
+        elif self.ambient_locked:
+            self.flip_ambient_mode = not self.flip_ambient_mode
+        else:
+            self.ambient_preference = not self.ambient_preference
+        self.anim_timer.setInterval(self.target_frame_interval)
+        self.update()
+        self.ambient_toggled.emit()
+
     def save_live_config(self):
         if not self.preview_mode and self.config_path and self.full_config is not None:
             self.full_config["clock_scales"] = self.clock_scales
             self.full_config["clock_style"] = self.clock_style
-            import json, os
-            os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
+            self.full_config["last_clock_style"] = self.last_clock_style
+            self.full_config["ambient_mode"] = self.ambient_preference
+            self.full_config["flip_ambient_mode"] = self.flip_ambient_mode
             try:
-                with open(self.config_path, 'w') as f:
-                    json.dump(self.full_config, f)
+                write_json_atomic(self.config_path, self.full_config)
             except Exception:
                 pass
 
+    def closeEvent(self, event):
+        if (
+            self.strict_exit
+            and not self.preview_mode
+            and not getattr(self, "studio_mode", False)
+            and not getattr(self, "_allow_locked_close", False)
+        ):
+            event.ignore()
+            return
+        if hasattr(self, "anim_timer"):
+            self.anim_timer.stop()
+        if hasattr(self, "sync_timer"):
+            self.sync_timer.stop()
+        if not self.preview_mode and not getattr(self, "studio_mode", False):
+            app = QApplication.instance()
+            if app is not None:
+                for w in list(app.topLevelWidgets()):
+                    if w is not self and isinstance(w, CrispAestheticFlipClock) and not w.preview_mode and not getattr(w, "studio_mode", False):
+                        w._allow_locked_close = True
+                        w.close()
+                app.quit()
+        super().closeEvent(event)
+
     def checkTime(self):
+        if self.clock_style == 1 and self.show_weather and self.isVisible():
+            self.weather_service.refresh_if_due()
         now = QTime.currentTime()
-        if now.minute() != self.target_time.minute():
+        if (now.hour(), now.minute()) != (self.target_time.hour(), self.target_time.minute()):
+            next_minute = self.target_time.addSecs(60)
+            consecutive = (next_minute.hour(), next_minute.minute()) == (now.hour(), now.minute())
+            self.dino_roll_started = time.monotonic() if self.clock_style == 2 and consecutive else None
+            self.dino_roll_from = self.target_time
             self.old_time = self.target_time
             self.target_time = QTime(now.hour(), now.minute())
             self.animating = True
@@ -724,7 +1472,9 @@ class CrispAestheticFlipClock(QWidget):
         elif not self.show_bg and self.bg_opacity > 0.0:
             self.bg_opacity = max(0.0, self.bg_opacity - (0.04 * time_factor))
             
-        self.time_elapsed += dt
+        target_rate = self.orb_speed if self.clock_style == AMBIENT_ONLY else 1.0
+        self.orb_rate += (target_rate - self.orb_rate) * min(1.0, dt * 8)
+        self.time_elapsed += dt * self.orb_rate
         
         # Dino Game Loop with Delta-Time Physics (Buttery smooth on 165Hz)
         if self.clock_style == 2:
@@ -816,7 +1566,7 @@ class CrispAestheticFlipClock(QWidget):
         # Dynamic Frame Throttle (Power Optimization):
         # When Flip Clock is static (not animating, no ambient glow, and not preview mode),
         # throttle frame timer from 165Hz/60Hz down to 1000ms (1 FPS), dropping CPU usage to < 0.5%
-        if self.clock_style == 0 and not self.animating and not self.show_bg and self.bg_opacity <= 0.0:
+        if self.clock_style == 0 and not self.animating and not self.show_bg and self.bg_opacity <= 0.0 and (time.monotonic() - getattr(self, "_mode_fade_started", -10.0) >= 0.20):
             if self.anim_timer.interval() != 1000:
                 self.anim_timer.setInterval(1000)
         else:
@@ -868,7 +1618,10 @@ class CrispAestheticFlipClock(QWidget):
         families = []
         if getattr(self, "primary_font_family", ""):
             families.append(self.primary_font_family)
-        families.extend(["Google Sans", "Product Sans", "Segoe UI", "Arial"])
+        defaults = ["Google Sans", "Product Sans", "Segoe UI", "Arial"]
+        if sys.platform.startswith("linux"):
+            defaults.insert(0, "Google Sans Flex")
+        families.extend(defaults)
         font.setFamilies(families)
         font.setPixelSize(int(h * 0.65)) 
         font.setWeight(QFont.Weight.Black) 
@@ -881,7 +1634,7 @@ class CrispAestheticFlipClock(QWidget):
 
         if ampm:
             font_ampm = QFont()
-            font_ampm.setFamilies(["Google Sans", "Product Sans", "Segoe UI", "Arial"])
+            font_ampm.setFamilies(defaults)
             font_ampm.setPixelSize(int(h * 0.09))
             font_ampm.setWeight(QFont.Weight.Bold)
             font_ampm.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
@@ -942,7 +1695,8 @@ class CrispAestheticFlipClock(QWidget):
         self.drawMechanicalSplit(painter, x, y, w, h)
 
     def draw_flipclock_style(self, painter, w, h):
-        card_h = int(h * self.clock_scales[str(self.clock_style)])
+        max_card_h = int((w * 0.88) / 1.77)
+        card_h = max(40, min(int(h * self.clock_scales[str(self.clock_style)]), max_card_h))
         card_w = int(card_h * 0.85) 
         spacing = int(card_w * 0.08) 
         
@@ -971,72 +1725,95 @@ class CrispAestheticFlipClock(QWidget):
     # DESIGN 2: MODERN PIXEL ROTARY (DUAL RING)
     # ==========================================
     def rotary_battery_status(self):
-        now=time.monotonic()
-        if now<getattr(self,'_battery_check_due',0):return self._battery_display
-        bat_text = "100%"
-        bat_val = 100
-        is_charging = False
-        if sys.platform.startswith("win32"):
-            try:
-                class SYSTEM_POWER_STATUS(ctypes.Structure):
-                    _fields_ = [
-                        ('ACLineStatus', ctypes.c_byte),
-                        ('BatteryFlag', ctypes.c_byte),
-                        ('BatteryLifePercent', ctypes.c_byte),
-                        ('SystemStatusFlag', ctypes.c_byte),
-                        ('BatteryLifeTime', ctypes.c_ulong),
-                        ('BatteryFullLifeTime', ctypes.c_ulong),
-                    ]
-                sys_pwr = SYSTEM_POWER_STATUS()
-                ctypes.windll.kernel32.GetSystemPowerStatus(ctypes.byref(sys_pwr))
-                if sys_pwr.BatteryLifePercent == 255:
-                    bat_text = "PWR"
-                else:
-                    bat_text = f"{sys_pwr.BatteryLifePercent}%"
-                    bat_val = sys_pwr.BatteryLifePercent
-                    if sys_pwr.ACLineStatus == 1:
-                        is_charging = True
-            except Exception:
-                pass
-        elif sys.platform.startswith("linux"):
-            try:
-                import glob
-                bat_paths = glob.glob("/sys/class/power_supply/BAT*")
-                if bat_paths:
-                    cap_file = os.path.join(bat_paths[0], "capacity")
-                    status_file = os.path.join(bat_paths[0], "status")
-                    if os.path.exists(cap_file):
-                        with open(cap_file, "r") as f:
-                            bat_val = int(f.read().strip())
-                            bat_text = f"{bat_val}%"
-                    if os.path.exists(status_file):
-                        with open(status_file, "r") as f:
-                            is_charging = (f.read().strip().lower() == "charging")
-            except Exception:
-                pass
-            
-
-        self._battery_display=(bat_text,bat_val,is_charging)
-        self._battery_check_due=now+1
+        now = time.monotonic()
+        if now >= getattr(self, "_battery_check_due", float("-inf")):
+            self._battery_display = read_battery_status()
+            self._battery_check_due = now + 1
         return self._battery_display
 
-    def draw_rotary_style(self, painter, w, h):
-        now = QTime.currentTime()
-        msec = now.msec()
-        
-        sec_val = now.second() + msec / 1000.0
-        min_val = now.minute() + sec_val / 60.0
-        
-        hour = now.hour()
-        lz = self.leading_zeros.get(str(self.clock_style), False)
-        if self.use_24hr:
-            hour_str = f"{hour:02d}" if lz else str(hour)
+    def condition_pixmap(self, code, day):
+        if code <= 2:
+            choices = ("sunny", "mostly_sunny", "partly_cloudy") if day else ("clear", "mostly_clear", "partly_clear")
+            name = choices[code] if code >= 0 else "cloudy"
+        elif code in (45, 48):
+            name = "dust"
+        elif code in (56, 57, 66, 67):
+            name = "sleet_hail"
+        elif 51 <= code <= 55:
+            name = "drizzle"
+        elif 71 <= code <= 77 or code in (85, 86):
+            name = "snow_showers"
+        elif 61 <= code <= 65 or 80 <= code <= 82:
+            name = "showers"
+        elif code in (95, 96, 99):
+            name = "strong_tstorms"
         else:
-            hour_12 = hour % 12
-            if hour_12 == 0: hour_12 = 12
-            hour_str = f"{hour_12:02d}" if lz else str(hour_12)
+            name = "cloudy"
+        if not hasattr(self, "_weather_icons"):
+            self._weather_icons = {}
+        if name not in self._weather_icons:
+            self._weather_icons[name] = QPixmap(str(Path(__file__).parent / "ui-assets" / "google-weather" / (name + ".png")))
+        return self._weather_icons[name]
 
-        cx = float(w) * 0.10 
+    @staticmethod
+    def draw_rotary_digits(painter, bounds, previous, current, progress):
+        metrics = QFontMetricsF(painter.font())
+        count = max(len(previous), len(current))
+        pairs = list(zip(previous.rjust(count), current.rjust(count)))
+        def advance(char):
+            return 0 if char == " " else metrics.horizontalAdvance(char)
+        widths = [(advance(a), advance(b)) for a, b in pairs]
+        slots = [a + (b - a) * progress for a, b in widths]
+        x = bounds.center().x() - sum(slots) / 2
+        baseline = bounds.center().y() + (metrics.ascent() - metrics.descent()) / 2
+        travel = min(bounds.height(), metrics.height())
+        painter.save()
+        painter.setClipRect(QRectF(bounds.left(), bounds.center().y() - travel / 2,
+                                   bounds.width(), travel), Qt.ClipOperation.IntersectClip)
+        for (old, new), (a, b), width in zip(pairs, widths, slots):
+            center = x + width / 2
+            if old != new and old != " ":
+                painter.drawText(QPointF(center - a / 2, baseline + progress * travel), old)
+            if new != " ":
+                offset = (progress - 1) * travel if old != new else 0
+                painter.drawText(QPointF(center - b / 2, baseline + offset), new)
+            x += width
+        painter.restore()
+
+    def draw_rotary_style(self, painter, w, h):
+        wall = QTime.currentTime().msecsSinceStartOfDay() / 1000.0
+        tick = time.perf_counter()
+        if not hasattr(self, "_rotary_epoch"):
+            self._rotary_epoch = tick - wall
+        phase = (tick - self._rotary_epoch) % 86400
+        if phase >= 86400.0:
+            phase = 0.0
+        if abs((phase - wall + 43200) % 86400 - 43200) > 0.05:
+            self._rotary_epoch = tick - wall
+            phase = wall % 86400
+            if phase >= 86400.0:
+                phase = 0.0
+        sec_val = phase % 60
+        minute = int(phase // 60) % 60
+        hour = int(phase // 3600) % 24
+        current = QTime(hour, minute)
+        hour_str, minute_str, _ = self.get_time_strings(current)
+        previous_phase = getattr(self, "_rotary_last_phase", phase)
+        self._rotary_last_phase = phase
+        elapsed = (phase - previous_phase) % 86400
+        if int(previous_phase // 60) != int(phase // 60) or elapsed > 1:
+            self._rotary_rolling = elapsed <= 1
+        old_hour, old_minute = hour_str, minute_str
+        progress = 1.0
+        if getattr(self, "_rotary_rolling", False) and sec_val < 0.68:
+            fraction = sec_val / 0.68
+            progress = fraction * fraction * (3 - 2 * fraction)
+            old_hour, old_minute, _ = self.get_time_strings(current.addSecs(-60))
+        else:
+            self._rotary_rolling = False
+
+        h_eff = max(1, min(h, int(w * 9 / 16)))
+        cx = float(w) * (0.14 if h > w else 0.10)
         cy = float(h) * 0.5
         R_min = float(w) * 0.22 
         R_sec = float(w) * 0.32 
@@ -1060,6 +1837,26 @@ class CrispAestheticFlipClock(QWidget):
             f.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
             self._rotary_fonts[key]=f
             return f
+
+        def draw_wheel_number(font, number, x, y, color):
+            if not hasattr(self, "_wheel_outlines"):
+                self._wheel_outlines = {}
+            key = (font.pixelSize(), number)
+            path = self._wheel_outlines.get(key)
+            if path is None:
+                if len(self._wheel_outlines) >= 96:
+                    self._wheel_outlines.clear()
+                path = QPainterPath()
+                path.setFillRule(Qt.FillRule.WindingFill)
+                path.addText(QPointF(), font, f"{number:02d}")
+                center = path.boundingRect().center()
+                path.translate(-center.x(), -center.y())
+                self._wheel_outlines[key] = path
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.translate(x, y)
+            painter.fillPath(path, color)
+            painter.restore()
 
         # --- MINUTE WHEEL ---
         def draw_minute_wheel(radius, val_float, font_size):
@@ -1089,18 +1886,12 @@ class CrispAestheticFlipClock(QWidget):
                     
                     color = QColor(muted_grey)
                     color.setAlpha(int(255 * text_opacity))
-                    painter.setPen(color)
-                    painter.setFont(font)
-                    
-                    box_size = w * 0.1
-                    text_rect = QRectF(tx - box_size/2, ty - box_size/2, box_size, box_size)
-                    painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, f"{i:02d}")
+                    draw_wheel_number(font, i, tx, ty, color)
 
                 # 2. Rotated Tick Lines
-                painter.save()
-                painter.translate(cx, cy)
-                painter.rotate(angle_deg)
-                painter.translate(radius + tick_offset, 0)
+                rad = math.radians(angle_deg)
+                dx, dy = math.cos(rad), math.sin(rad)
+                outer = radius + tick_offset
                 tick_color = QColor(120, 125, 130)
                 
                 if i % 5 == 0:
@@ -1112,8 +1903,8 @@ class CrispAestheticFlipClock(QWidget):
                     painter.setPen(QPen(tick_color, 1.5)) 
                     tick_len = w * 0.002
                     
-                painter.drawLine(int(-tick_len), 0, int(tick_len), 0)
-                painter.restore()
+                painter.drawLine(QPointF(cx + (outer-tick_len)*dx, cy + (outer-tick_len)*dy),
+                                 QPointF(cx + (outer+tick_len)*dx, cy + (outer+tick_len)*dy))
 
         # --- SECOND WHEEL (Perfect Unified Single-Track) ---
         def draw_second_wheel(radius, val_float, font_size):
@@ -1135,18 +1926,12 @@ class CrispAestheticFlipClock(QWidget):
                     
                     color = QColor(accent_color)
                     color.setAlpha(int(255 * opacity))
-                    painter.setPen(color)
-                    painter.setFont(font)
-                    
-                    box_size = w * 0.1
-                    text_rect = QRectF(tx - box_size/2, ty - box_size/2, box_size, box_size)
-                    painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, f"{i:02d}")
+                    draw_wheel_number(font, i, tx, ty, color)
 
                 # 2. Rotated Tick Lines
-                painter.save()
-                painter.translate(cx, cy)
-                painter.rotate(angle_deg)
-                painter.translate(radius + tick_offset, 0)
+                rad = math.radians(angle_deg)
+                dx, dy = math.cos(rad), math.sin(rad)
+                outer = radius + tick_offset
                 tick_color = QColor(120, 125, 130)
                 
                 if i % 5 == 0:
@@ -1158,15 +1943,15 @@ class CrispAestheticFlipClock(QWidget):
                     painter.setPen(QPen(tick_color, 1.5)) 
                     tick_len = w * 0.002
                     
-                painter.drawLine(int(-tick_len), 0, int(tick_len), 0)
-                painter.restore()
+                painter.drawLine(QPointF(cx + (outer-tick_len)*dx, cy + (outer-tick_len)*dy),
+                                 QPointF(cx + (outer+tick_len)*dx, cy + (outer+tick_len)*dy))
 
         # 1. Draw flush rings 
-        draw_minute_wheel(R_min, min_val, h * 0.050) 
-        draw_second_wheel(R_sec, sec_val, h * 0.035) 
+        draw_minute_wheel(R_min, minute - (1 - progress), h_eff * 0.050)
+        draw_second_wheel(R_sec, sec_val, h_eff * 0.035) 
 
         # 2. The Pill Enclosure
-        pill_h = h * 0.14
+        pill_h = h_eff * 0.14
         pill_left = cx + R_min - w * 0.055 
         pill_right = cx + R_sec + w * 0.045
         pill_rect = QRectF(pill_left, cy - pill_h/2, pill_right - pill_left, pill_h)
@@ -1176,19 +1961,19 @@ class CrispAestheticFlipClock(QWidget):
         painter.drawRoundedRect(pill_rect, pill_h/2, pill_h/2)
 
         # 3. Fixed Exact Minute inside Pill overlay
-        font_min_fixed = make_rotary_font(h * 0.070, QFont.Weight.Bold)
+        font_min_fixed = make_rotary_font(h_eff * 0.070, QFont.Weight.Bold)
         painter.setFont(font_min_fixed)
         painter.setPen(pure_white)
-        min_rect = QRectF(cx + R_min - w*0.05, cy - h*0.05, w*0.1, h*0.1)
-        painter.drawText(min_rect, Qt.AlignmentFlag.AlignCenter, f"{now.minute():02d}")
+        min_rect = QRectF(cx + R_min - w*0.06, cy - h_eff*0.05, w*0.12, h_eff*0.1)
+        self.draw_rotary_digits(painter, min_rect, old_minute, minute_str, progress)
 
         # 4. Hard-Anchored Left Hour
-        font_hr = make_rotary_font(h * 0.28, QFont.Weight.Normal)
+        font_hr = make_rotary_font(h_eff * 0.28, QFont.Weight.Normal)
         painter.setFont(font_hr)
         painter.setPen(off_white)
         
-        hr_rect = QRectF(cx - w * 0.15, cy - h * 0.25, w * 0.30, h * 0.50)
-        painter.drawText(hr_rect, Qt.AlignmentFlag.AlignCenter, hour_str)
+        hr_rect = QRectF(max(0.0, cx - w * 0.15), cy - h_eff * 0.25, w * 0.30, h_eff * 0.50)
+        self.draw_rotary_digits(painter, hr_rect, old_hour, hour_str, progress)
 
         # 5. Right Side Date, Weather & Battery Display
         date_now = QDate.currentDate()
@@ -1200,146 +1985,143 @@ class CrispAestheticFlipClock(QWidget):
         center_x = date_x + box_w / 2
         
         if self.show_info:
-            offset_y = cy - h * 0.02
+            offset_y = cy - h_eff * 0.02
         else:
-            offset_y = cy + h * 0.015
+            offset_y = cy + h_eff * 0.015
         
         # Draw Center Aligned Date Text
-        font_date_1 = make_rotary_font(h * 0.022, QFont.Weight.Normal)
+        font_date_1 = QFont(["Google Sans Flex", "Segoe UI", "Arial"])
+        font_date_1.setPixelSize(max(1, round(h_eff * 0.022)))
+        font_date_1.setWeight(QFont.Weight.Medium)
         font_date_1.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 4.0)
         
-        font_date_2 = make_rotary_font(h * 0.038, QFont.Weight.Bold)
+        font_date_2 = QFont(["Google Sans Flex", "Segoe UI", "Arial"])
+        font_date_2.setPixelSize(max(1, round(h_eff * 0.038)))
+        font_date_2.setWeight(QFont.Weight.Bold)
+        font_date_2.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
         font_date_2.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 3.0)
-        
-        painter.setFont(font_date_1)
-        painter.setPen(accent_color)
-        painter.drawText(QRectF(date_x, offset_y - h * 0.10, box_w, h * 0.08), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom, date_str_1)
-        
-        painter.setFont(font_date_2)
-        painter.setPen(pure_white)
-        painter.drawText(QRectF(date_x, offset_y - h * 0.01, box_w, h * 0.08), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, date_str_2)
-        
-        show_w = getattr(self, 'show_weather', True)
-        show_b = getattr(self, 'show_battery', True)
+
+        dpr = painter.device().devicePixelRatioF()
+        date_key = (date_str_1, font_date_1.key())
+        if getattr(self, "_date_key", None) != date_key:
+            outline = QPainterPath()
+            outline.setFillRule(Qt.FillRule.WindingFill)
+            outline.addText(QPointF(), font_date_1, date_str_1)
+            self._date_outline = outline
+            self._date_bounds = outline.boundingRect()
+            self._date_key = date_key
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        date_bottom = offset_y - h_eff * 0.02 - font_date_1.pixelSize() * 0.2
+        painter.translate(round((center_x - self._date_bounds.center().x()) * dpr) / dpr,
+                          round((date_bottom - self._date_bounds.bottom()) * dpr) / dpr)
+        painter.fillPath(self._date_outline, accent_color)
+        painter.restore()
+
+        key = (date_str_2, font_date_2.key(), dpr)
+        if getattr(self, "_weekday_key", None) != key:
+            outline = QPainterPath()
+            outline.setFillRule(Qt.FillRule.WindingFill)
+            outline.addText(QPointF(0, 0), font_date_2, date_str_2)
+            ink = outline.boundingRect()
+            width = max(1, math.ceil(ink.width() * dpr) + 2)
+            height = max(1, math.ceil(ink.height() * dpr) + 2)
+            image = QImage(width * 2, height * 2, QImage.Format.Format_ARGB32_Premultiplied)
+            image.fill(Qt.GlobalColor.transparent)
+            raster = QPainter(image)
+            raster.setRenderHint(QPainter.RenderHint.Antialiasing)
+            raster.translate(2, 2)
+            raster.scale(2 * dpr, 2 * dpr)
+            raster.translate(-ink.left(), -ink.top())
+            raster.fillPath(outline, pure_white)
+            raster.end()
+            self._weekday_image = image.scaled(width, height, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                               Qt.TransformationMode.SmoothTransformation)
+            self._weekday_image.setDevicePixelRatio(dpr)
+            self._weekday_key = key
+        mark = self._weekday_image
+        left = round(center_x * dpr - mark.width() / 2) / dpr
+        top = round((offset_y - h * 0.01 + font_date_2.pixelSize() * 0.23) * dpr) / dpr
+        painter.drawImage(QPointF(left, top), mark)
+
+        weather = self.weather_service.reading
+        show_w = self.show_weather and weather is not None and -900 <= time.time() - weather["stamp"] <= 3600
+        battery = self.rotary_battery_status() if self.show_info and self.show_battery else None
+        show_b = battery is not None
         use_f = getattr(self, 'use_fahrenheit', False)
         
         if self.show_info and (show_w or show_b):
             info_y = offset_y + h * 0.05
             info_h = h * 0.04
             
-            font_info = QFont(["Segoe UI Variable Text", "Segoe UI", "Arial"])
-            font_info.setPixelSize(int(h * 0.016))
-            font_info.setWeight(QFont.Weight.Medium)
-            font_info.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 1.0)
-            font_info.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+            font_info = QFont(font_date_2)
+            font_info.setPixelSize(max(1, round(h * 0.016)))
+            font_info.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.5)
             painter.setFont(font_info)
             fm = painter.fontMetrics()
             
             # Weather text
-            c_temp = getattr(self, 'weather_temp', 24)
-            if use_f:
-                f_temp = int(c_temp * 9 / 5 + 32)
-                weather_text = f"{f_temp}\u00B0F"
-            else:
-                weather_text = f"{c_temp}\u00B0C"
-                
-            w_text_width = fm.horizontalAdvance(weather_text)
-            emoji_w = w * 0.012
-            w_gap = w * 0.004
-            weather_total_w = emoji_w + w_gap + w_text_width
-            w_icon_size = h * 0.016
-            
-            # Battery text & status
-            bat_text,bat_val,is_charging=self.rotary_battery_status()
-
-            bat_icon_w = w * 0.019
-            bat_icon_h = h * 0.015
-            b_gap = w * 0.005
-            bat_text_w = fm.horizontalAdvance(bat_text)
-            battery_total_w = bat_icon_w + b_gap + bat_text_w
-            bat_icon_y = info_y + info_h/2 - bat_icon_h/2
-            
-            # Coordinate layout
-            if show_w and show_b:
-                weather_icon_x = center_x - w * 0.02 - weather_total_w
-                weather_text_x = weather_icon_x + emoji_w + w_gap
-                bat_icon_x = center_x + w * 0.02
-                bat_text_x = bat_icon_x + bat_icon_w + b_gap
-                
-                # Center separator dot
-                painter.setPen(QColor(120, 125, 130))
-                painter.drawText(QRectF(center_x - w*0.01, info_y, w*0.02, info_h), Qt.AlignmentFlag.AlignCenter, "\u2022")
-            elif show_w:
-                weather_icon_x = center_x - weather_total_w / 2
-                weather_text_x = weather_icon_x + emoji_w + w_gap
-            elif show_b:
-                bat_icon_x = center_x - battery_total_w / 2
-                bat_text_x = bat_icon_x + bat_icon_w + b_gap
-                
-            # Render Weather
+            weather_text = ""
             if show_w:
-                painter.save()
-                painter.translate(weather_icon_x + emoji_w/2, info_y + info_h/2)
+                temp = weather["temp"]
+                weather_text = f"{temp * 9/5 + 32:.1f}°F" if use_f else f"{temp:.1f}°C"
+
+            w_text_width = fm.horizontalAdvance(weather_text)
+            em = font_info.pixelSize()
+            icon_gap = em * 0.28
+            battery_text_gap = em * 0.42
+            weather_size = em * 1.25
+            numeral_ink = fm.tightBoundingRect("0123456789%")
+            bat_icon_h = numeral_ink.height()
+            bat_icon_w = max(em * 1.7, bat_icon_h * 2.1)
+            tip_width = em * 0.14
+            bat_val, is_charging, saver = battery if show_b else (0, False, False)
+            bat_text = f"{bat_val}%" if show_b else ""
+            bat_text_w = fm.horizontalAdvance(bat_text)
+            weather_width = weather_size + icon_gap + w_text_width if show_w else 0
+            battery_width = bat_icon_w + tip_width + battery_text_gap + bat_text_w if show_b else 0
+            separator_width = em * 1.48 if show_w and show_b else 0
+            start = center_x - (weather_width + separator_width + battery_width) / 2
+            mid_y = info_y + info_h / 2
+            baseline = mid_y - (numeral_ink.y() + numeral_ink.height() / 2)
+            weather_text_x = start + weather_size + icon_gap
+            bat_icon_x = start + weather_width + separator_width
+            bat_icon_y = mid_y - bat_icon_h / 2
+            bat_text_x = bat_icon_x + bat_icon_w + tip_width + battery_text_gap
+            if separator_width:
                 painter.setPen(Qt.PenStyle.NoPen)
-                code = getattr(self, 'weather_code', 0) if getattr(self, "live_weather", False) else 0
-                if code in [0, 1]:
-                    painter.setBrush(QColor(255, 210, 80))
-                    painter.drawEllipse(QRectF(-w_icon_size*0.4, -w_icon_size*0.4, w_icon_size*0.8, w_icon_size*0.8))
-                elif code in [2, 3, 45, 48]:
-                    painter.setBrush(QColor(180, 190, 200))
-                    painter.drawEllipse(QRectF(-w_icon_size*0.4, -w_icon_size*0.2, w_icon_size*0.8, w_icon_size*0.5))
-                    painter.drawEllipse(QRectF(-w_icon_size*0.2, -w_icon_size*0.4, w_icon_size*0.5, w_icon_size*0.5))
-                elif 50 <= code <= 67 or 80 <= code <= 82:
-                    painter.setBrush(QColor(100, 150, 255))
-                    path = QPainterPath()
-                    path.moveTo(0, -w_icon_size*0.4)
-                    path.lineTo(-w_icon_size*0.3, w_icon_size*0.1)
-                    path.arcTo(QRectF(-w_icon_size*0.3, -w_icon_size*0.2, w_icon_size*0.6, w_icon_size*0.6), 180, 180)
-                    path.closeSubpath()
-                    painter.drawPath(path)
-                elif 70 <= code <= 77 or 85 <= code <= 86:
-                    painter.setPen(QPen(QColor(255, 255, 255), 2))
-                    painter.drawLine(int(-w_icon_size*0.3), 0, int(w_icon_size*0.3), 0)
-                    painter.drawLine(0, int(-w_icon_size*0.3), 0, int(w_icon_size*0.3))
-                    painter.drawLine(int(-w_icon_size*0.2), int(-w_icon_size*0.2), int(w_icon_size*0.2), int(w_icon_size*0.2))
-                    painter.drawLine(int(-w_icon_size*0.2), int(w_icon_size*0.2), int(w_icon_size*0.2), int(-w_icon_size*0.2))
-                elif 95 <= code <= 99:
-                    painter.setBrush(QColor(200, 100, 255))
-                    path = QPainterPath()
-                    path.moveTo(0, -w_icon_size*0.4)
-                    path.lineTo(-w_icon_size*0.3, w_icon_size*0.1)
-                    path.lineTo(0, 0)
-                    path.lineTo(0, w_icon_size*0.4)
-                    path.lineTo(w_icon_size*0.3, -w_icon_size*0.1)
-                    path.lineTo(0, 0)
-                    path.closeSubpath()
-                    painter.drawPath(path)
-                else:
-                    painter.setBrush(QColor(255, 210, 80))
-                    painter.drawEllipse(QRectF(-w_icon_size*0.4, -w_icon_size*0.4, w_icon_size*0.8, w_icon_size*0.8))
-                painter.restore()
-                
+                painter.setBrush(QColor(120, 125, 130))
+                r = max(1, em * 0.12)
+                painter.drawEllipse(QPointF(start + weather_width + separator_width/2, mid_y), r, r)
+            if show_w:
+                pixmap = self.condition_pixmap(weather["code"], weather["day"])
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                painter.drawPixmap(QRectF(start, mid_y-weather_size/2, weather_size, weather_size),
+                                   pixmap, QRectF(pixmap.rect()))
                 painter.setFont(font_info)
                 painter.setPen(QColor(230, 235, 240))
-                painter.drawText(QRectF(weather_text_x, info_y, w_text_width, info_h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, weather_text)
+                painter.drawText(QPointF(weather_text_x, baseline), weather_text)
                 
             # Render Battery
             if show_b:
-                painter.setPen(QPen(QColor(255, 255, 255), 1.5))
-                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(Qt.PenStyle.NoPen)
+                if bat_val < 20:
+                    track, fill = "#70494C", "#F1A6A8"
+                elif saver:
+                    track, fill = "#675B39", "#ECD28D"
+                else:
+                    track, fill = "#42594F", "#A5DCC1"
+                painter.setBrush(QColor(track))
                 painter.drawRoundedRect(QRectF(bat_icon_x, bat_icon_y, bat_icon_w, bat_icon_h), 2, 2)
                 
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QColor(255, 255, 255))
-                painter.drawRoundedRect(QRectF(bat_icon_x + bat_icon_w + 1.5, bat_icon_y + bat_icon_h*0.3, w*0.0015, bat_icon_h*0.4), 1, 1)
+                painter.drawRoundedRect(QRectF(bat_icon_x + bat_icon_w + tip_width*0.2, bat_icon_y + bat_icon_h*0.3, tip_width*0.8, bat_icon_h*0.4), 1, 1)
                 
-                fill_margin = 2.5
+                fill_margin = max(0.6, bat_icon_h * 0.13)
                 fill_w = (bat_icon_w - fill_margin * 2) * (bat_val / 100.0)
                 fill_h = bat_icon_h - fill_margin * 2
-                if bat_val <= 20:
-                    painter.setBrush(QColor(255, 80, 80))
-                else:
-                    painter.setBrush(QColor(160, 230, 160))
+                painter.setBrush(QColor(fill))
                 if fill_w > 0:
                     painter.drawRoundedRect(QRectF(bat_icon_x + fill_margin, bat_icon_y + fill_margin, fill_w, fill_h), 1, 1)
                 
@@ -1347,41 +2129,72 @@ class CrispAestheticFlipClock(QWidget):
                     painter.save()
                     painter.translate(bat_icon_x + bat_icon_w/2, bat_icon_y + bat_icon_h/2)
                     bolt = QPainterPath()
-                    bw = bat_icon_w * 0.15
-                    bh = bat_icon_h * 0.35
-                    bolt.moveTo(bw*0.3, -bh)
-                    bolt.lineTo(-bw*0.8, 0)
-                    bolt.lineTo(0, 0)
-                    bolt.lineTo(-bw*0.3, bh)
-                    bolt.lineTo(bw*0.8, 0)
-                    bolt.lineTo(0, 0)
+                    painter.scale(bat_icon_h, bat_icon_h)
+                    bolt.moveTo(0.12, -0.30)
+                    bolt.lineTo(-0.18, 0.045)
+                    bolt.lineTo(-0.025, 0.045)
+                    bolt.lineTo(-0.10, 0.30)
+                    bolt.lineTo(0.18, -0.055)
+                    bolt.lineTo(0.035, -0.055)
                     bolt.closeSubpath()
-                    painter.setBrush(QColor(255, 255, 255))
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.drawPath(bolt)
+                    # Reverse the ink over the filled portion as it crosses the bolt.
+                    painter.fillPath(bolt, QColor(fill))
+                    filled_edge = (fill_margin + fill_w - bat_icon_w / 2) / bat_icon_h
+                    if filled_edge > -0.18:
+                        painter.setClipRect(QRectF(-0.2, -0.31, filled_edge + 0.2, 0.62),
+                                            Qt.ClipOperation.IntersectClip)
+                        painter.fillPath(bolt, QColor(track))
                     painter.restore()
                     
                 painter.setFont(font_info)
                 painter.setPen(QColor(230, 235, 240))
-                painter.drawText(QRectF(bat_text_x, bat_icon_y, bat_text_w + 5, bat_icon_h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, bat_text)
+                painter.drawText(QPointF(bat_text_x, baseline), bat_text)
 
     # ==========================================
     # DESIGN 3: DINO GAME CLOCK
     # ==========================================
+    def draw_dino_time(self, painter, bounds):
+        hour, minute, _ = self.get_time_strings(self.target_time)
+        current = f"{hour:>2}:{minute}"
+        previous = current
+        progress = 1.0
+        if self.dino_roll_started is not None:
+            elapsed = time.monotonic() - self.dino_roll_started
+            if elapsed < 0.42:
+                hour, minute, _ = self.get_time_strings(self.dino_roll_from)
+                previous = f"{hour:>2}:{minute}"
+                phase = max(0.0, elapsed / 0.42)
+                progress = phase * phase * (3 - 2 * phase)
+            else:
+                self.dino_roll_started = None
+
+        metrics = painter.fontMetrics()
+        digit = max(metrics.horizontalAdvance(c) for c in "0123456789")
+        colon = metrics.horizontalAdvance(":")
+        first = digit * ((previous[0] != " ") * (1 - progress) + (current[0] != " ") * progress)
+        x = bounds.center().x() - (first + 3 * digit + colon) / 2
+        flags = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop
+        for index, (old, new) in enumerate(zip(previous, current)):
+            width = colon if new == ":" else digit
+            cell = QRectF(x, bounds.top(), width, bounds.height())
+            if index == 0:
+                cell.translate(first - width, 0)
+            if old == new:
+                if new != " ":
+                    painter.drawText(cell, flags, new)
+            else:
+                painter.save()
+                painter.setClipRect(bounds, Qt.ClipOperation.IntersectClip)
+                distance = bounds.height()
+                painter.drawText(cell.translated(0, progress * distance), flags, old)
+                painter.drawText(cell.translated(0, (progress - 1) * distance), flags, new)
+                painter.restore()
+            x += first if index == 0 else width
+
     def draw_dino_style(self, painter, w, h):
-        now = QTime.currentTime()
-        hour = now.hour()
-        lz = self.leading_zeros.get(str(self.clock_style), False)
-        if self.use_24hr:
-            hour_str = f"{hour:02d}" if lz else str(hour)
-        else:
-            hour_12 = hour % 12
-            if hour_12 == 0: hour_12 = 12
-            hour_str = f"{hour_12:02d}" if lz else str(hour_12)
-        time_str = f"{hour_str}:{now.minute():02d}"
-        
-        base_size = int(h * 0.18)
-        scaled_size = int(base_size * (self.clock_scales[str(self.clock_style)] / 0.45))
+        h_eff = max(1, min(h, int(w * 9 / 16)))
+        base_size = int(h_eff * 0.18)
+        scaled_size = min(int(base_size * (self.clock_scales[str(self.clock_style)] / 0.45)), max(16, int(w * 0.16)))
         font_time = QFont([self.dino_font, "Bungee", "Arial Black"])
         font_time.setPixelSize(scaled_size)
         font_time.setWeight(QFont.Weight.Bold)
@@ -1391,27 +2204,36 @@ class CrispAestheticFlipClock(QWidget):
         painter.setFont(font_time)
         painter.setPen(QColor(255, 255, 255))
         time_rect = QRectF(0, h * 0.05, w, scaled_size * 1.2)
-        painter.drawText(time_rect, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, time_str)
+        self.draw_dino_time(painter, time_rect)
         
-        base_date = int(h * 0.025)
-        scaled_date = int(base_date * (self.clock_scales[str(self.clock_style)] / 0.45))
-        date_str = QDate.currentDate().toString("dddd, d MMMM")
-        font_date = QFont(["Segoe UI Variable Text", "Segoe UI", "Arial", "sans-serif"])
-        font_date.setPixelSize(scaled_date)
-        font_date.setWeight(QFont.Weight.DemiBold)
-        font_date.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
-        font_date.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
-        
-        painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
-        painter.setFont(font_date)
-        painter.setPen(QColor(245, 248, 252))
-        date_y = h * 0.05 + scaled_size * 1.30
-        date_rect = QRectF(0, date_y, w, scaled_date * 2)
-        painter.drawText(date_rect, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop, date_str)
-        painter.restore()
-        
+        caption = QDate.currentDate().toString("dddd, d MMMM")
+        dpr = painter.device().devicePixelRatioF()
+        pixels = max(1, round(h * 0.025 * self.clock_scales["2"] / 0.45 * dpr))
+        key = (caption, pixels, dpr)
+        if getattr(self, "_dino_caption_key", None) != key:
+            font = QFont(["Segoe UI Variable Text", "Segoe UI", "Arial", "sans-serif"])
+            font.setPixelSize(pixels)
+            font.setWeight(QFont.Weight.DemiBold)
+            font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+            font.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
+            metrics = QFontMetricsF(font)
+            ink = metrics.tightBoundingRect(caption).toAlignedRect()
+            image = QImage(ink.width() + 4, ink.height() + 4, QImage.Format.Format_ARGB32_Premultiplied)
+            image.fill(Qt.GlobalColor.transparent)
+            raster = QPainter(image)
+            raster.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            raster.setFont(font)
+            raster.setPen(QColor(245, 248, 252))
+            raster.drawText(QPointF(2 - ink.left(), 2 - ink.top()), caption)
+            raster.end()
+            image.setDevicePixelRatio(dpr)
+            self._dino_caption = image
+            self._dino_caption_offset = round(metrics.ascent()) + ink.top() - 2
+            self._dino_caption_key = key
+        caption_x = round((w * dpr - self._dino_caption.width()) / 2) / dpr
+        caption_y = (round((h * 0.05 + scaled_size * 1.30) * dpr) + self._dino_caption_offset) / dpr
+        painter.drawImage(QPointF(caption_x, caption_y), self._dino_caption)
+
         if self.dino_sound:
             painter.setPen(QColor(100, 100, 100))
             painter.setFont(QFont("Segoe UI", 12))
@@ -1521,31 +2343,54 @@ class CrispAestheticFlipClock(QWidget):
 
         painter.fillRect(QRectF(0, 0, w, h), QColor(0, 0, 0))
         
+        shift_orbs = self.clock_style == AMBIENT_ONLY and self.pixel_shift
+        if shift_orbs:
+            scale = 0.4 if self.preview_mode else 1.0
+            drift = time.monotonic() - self.pixel_shift_epoch
+            painter.save()
+            painter.translate(math.sin(drift * 0.04) * 8 * scale,
+                              math.cos(drift * 0.025) * 6 * scale)
+        self.update_orb_colors()
+        colors = tuple(QColor(color) for color in self.orb_colors)
+        for color, opacity in zip(colors, (76, 76, 127)):
+            color.setAlpha(opacity)
         self.draw_ambient_orb(
             painter, w, h, duration=12.0,
             start_x=0.45*w, start_y=0.25*h + 0.15*w, start_size=0.30*w,
             end_x=0.70*w, end_y=-0.10*h + 0.40*w, end_size=0.80*w,
-            color=QColor(12, 119, 255, 76) 
+            color=colors[0] 
         )
         self.draw_ambient_orb(
             painter, w, h, duration=11.5,
             start_x=0.55*w, start_y=0.30*h + 0.10*w, start_size=0.20*w,
             end_x=0.40*w, end_y=-0.10*h + 0.40*w, end_size=0.80*w,
-            color=QColor(0, 56, 255, 76) 
+            color=colors[1] 
         )
         self.draw_ambient_orb(
             painter, w, h, duration=15.0,
             start_x=0.45*w, start_y=0.30*h + 0.10*w, start_size=0.20*w,
             end_x=0.40*w, end_y=-0.50*h + 0.60*w, end_size=1.20*w,
-            color=QColor(65, 56, 210, 127) 
+            color=colors[2] 
         )
         
-        if self.pixel_shift:
-            mult = 0.4 if self.preview_mode else 1.0
-            shift_x = int(round(math.sin(self.time_elapsed * 0.04) * (8.0 * mult)))
-            shift_y = int(round(math.cos(self.time_elapsed * 0.025) * (6.0 * mult)))
+        if shift_orbs:
+            painter.restore()
+
+        if self.clock_style != AMBIENT_ONLY:
+            mode_elapsed = time.monotonic() - getattr(self, "_mode_fade_started", -10.0)
+            in_transition = 0.0 <= mode_elapsed < 0.18
             painter.save()
-            painter.translate(shift_x, shift_y)
+            if in_transition:
+                t = mode_elapsed / 0.18
+                eased = 1.0 - (1.0 - t) ** 3
+                painter.setOpacity(max(0.0, min(1.0, eased)))
+                painter.translate((1.0 - eased) * 10.0 * getattr(self, "_mode_slide_dir", 1), 0.0)
+            if self.pixel_shift:
+                mult = 0.4 if self.preview_mode else 1.0
+                drift_seconds = time.monotonic() - self.pixel_shift_epoch
+                shift_x = int(round(math.sin(drift_seconds * 0.04) * (8.0 * mult)))
+                shift_y = int(round(math.cos(drift_seconds * 0.025) * (6.0 * mult)))
+                painter.translate(shift_x, shift_y)
             if self.clock_style == 0:
                 self.draw_flipclock_style(painter, w, h)
             elif self.clock_style == 1:
@@ -1553,13 +2398,6 @@ class CrispAestheticFlipClock(QWidget):
             else:
                 self.draw_dino_style(painter, w, h)
             painter.restore()
-        else:
-            if self.clock_style == 0:
-                self.draw_flipclock_style(painter, w, h)
-            elif self.clock_style == 1:
-                self.draw_rotary_style(painter, w, h)
-            else:
-                self.draw_dino_style(painter, w, h)
             
         # Apply brightness overlay
         if self.brightness < 100:
@@ -1594,19 +2432,48 @@ class CrispAestheticFlipClock(QWidget):
             
         if self.strict_exit and event.key() == Qt.Key.Key_Z and (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
             if not self.preview_mode:
+                self._allow_locked_close = True
+                app = QApplication.instance()
+                if app is not None:
+                    for w in list(app.topLevelWidgets()):
+                        if isinstance(w, CrispAestheticFlipClock) and not w.preview_mode and not getattr(w, "studio_mode", False):
+                            w._allow_locked_close = True
                 self.close()
             return
             
+        if self.clock_style == AMBIENT_ONLY and event.key() in (
+            Qt.Key.Key_Equal, Qt.Key.Key_Plus, Qt.Key.Key_Minus
+        ):
+            event.accept()
+            return
+
+        def _sync_siblings(action):
+            if self.preview_mode:
+                return
+            app = QApplication.instance()
+            if app is None:
+                return
+            for w in list(app.topLevelWidgets()):
+                if w is not self and isinstance(w, CrispAestheticFlipClock) and not w.preview_mode and not getattr(w, "studio_mode", False):
+                    action(w)
+                    w.update()
+
         if event.key() == Qt.Key.Key_Equal or event.key() == Qt.Key.Key_Plus:
-            self.clock_scales[str(self.clock_style)] = min(0.95, self.clock_scales[str(self.clock_style)] + 0.05)
+            new_scale = min(0.95, self.clock_scales[str(self.clock_style)] + 0.05)
+            self.clock_scales[str(self.clock_style)] = new_scale
+            _sync_siblings(lambda w: w.clock_scales.__setitem__(str(w.clock_style), new_scale))
             self.update()
             self.save_live_config()
         elif event.key() == Qt.Key.Key_Minus:
-            self.clock_scales[str(self.clock_style)] = max(0.15, self.clock_scales[str(self.clock_style)] - 0.05)
+            new_scale = max(0.15, self.clock_scales[str(self.clock_style)] - 0.05)
+            self.clock_scales[str(self.clock_style)] = new_scale
+            _sync_siblings(lambda w: w.clock_scales.__setitem__(str(w.clock_style), new_scale))
             self.update()
             self.save_live_config()
         elif event.key() == Qt.Key.Key_Up or event.key() == Qt.Key.Key_Down:
-            self.clock_style = (self.clock_style + (1 if event.key() == Qt.Key.Key_Up else -1)) % 3 
+            next_style = (self.clock_style + (1 if event.key() == Qt.Key.Key_Up else -1)) % len(MODE_NAMES)
+            self.select_style(next_style)
+            _sync_siblings(lambda w: w.select_style(next_style))
             self.update()
             self.save_live_config()
         elif event.key() in (Qt.Key.Key_Space, Qt.Key.Key_F23):
@@ -1614,10 +2481,13 @@ class CrispAestheticFlipClock(QWidget):
                 self.dino_dead = False
                 self.dino_obstacles = []
                 self.dino_timer_msec = 0
-            else:
-                self.show_bg = not self.show_bg
+            elif not event.isAutoRepeat():
+                self.toggle_ambient()
+                _sync_siblings(lambda w: w.toggle_ambient())
+                self.save_live_config()
         elif self.enable_win_key and event.key() in (Qt.Key.Key_Meta, Qt.Key.Key_Super_L, Qt.Key.Key_Super_R):
-            self.show_bg = not self.show_bg
+            event.accept()
+            return
         else:
             if not self.strict_exit and not self.preview_mode:
                 self.close()
@@ -1646,7 +2516,7 @@ class CrispAestheticFlipClock(QWidget):
         self.close()
 
     def wheelEvent(self, event):
-        if self.preview_mode:
+        if self.preview_mode and self.clock_style != AMBIENT_ONLY:
             delta = event.angleDelta().y()
             if delta != 0:
                 step = 0.05 if delta > 0 else -0.05
@@ -1663,35 +2533,201 @@ class CrispAestheticFlipClock(QWidget):
 
 
 import urllib.request
+import urllib.error
 import threading
 import json
 import traceback
 
 class WeatherWorker(QThread):
     weather_updated = pyqtSignal(dict)
+    LOCATION_TTL_S = 6 * 3600
+    CACHE_MAX_AGE_S = 6 * 3600
+
+    def __init__(self, parent, cache_path=None):
+        super().__init__(parent)
+        self.cache_path = cache_path or os.path.join(get_app_config_dir(), "weather_cache.json")
+        self.reading = None
+        self.next_attempt = 0.0
+        self._cache = {}
+        self.weather_updated.connect(self.store_reading)
+        self._load_cached()
+
+    @staticmethod
+    def _weather_category(code):
+        if code in (0, 1, 2):
+            return 0
+        if code in (3, 45, 48):
+            return 1
+        if code in (71, 73, 75, 77, 85, 86):
+            return 3
+        if code in (95, 96, 99):
+            return 4
+        return 2
+
+    @classmethod
+    def _is_forecast_volatile(cls, current_temp, current_code, hourly, now_ts=None):
+        now_s = time.time() if now_ts is None else float(now_ts)
+        cur_cat = cls._weather_category(current_code)
+        for slot in hourly or ():
+            slot_t = float(slot.get("stamp", 0))
+            if not (now_s + 1200 <= slot_t <= now_s + 14400):
+                continue
+            if abs(float(slot.get("temp", current_temp)) - current_temp) >= 2.5:
+                return True
+            if cls._weather_category(int(slot.get("code", current_code))) != cur_cat:
+                return True
+        return False
+
+    @staticmethod
+    def compute_cadence_seconds(volatile=False):
+        bat = read_battery_status()
+        on_ac = is_on_ac_power()
+        if bat is not None:
+            pct, charging, power_save = bat
+            if power_save or (not charging and not on_ac and pct <= 20):
+                return 4 * 3600
+        if on_ac:
+            return 900 if volatile else 1800
+        return 2700 if volatile else 5400
+
+    def _resolve_cached_reading(self, now_ts=None):
+        now_s = time.time() if now_ts is None else float(now_ts)
+        cached = self._cache.get("reading")
+        if not isinstance(cached, dict):
+            return None
+        try:
+            stamp = float(cached["stamp"])
+            temp = float(cached["temp"])
+            code = int(cached["code"])
+            day = bool(cached["day"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        age = now_s - stamp
+        if age < -900 or age > self.CACHE_MAX_AGE_S:
+            return None
+        if age <= 3600:
+            return dict(temp=temp, code=code, day=day, stamp=stamp)
+        best_slot, best_diff = None, 3601.0
+        for slot in self._cache.get("hourly") or ():
+            try:
+                slot_t = float(slot["stamp"])
+                diff = abs(slot_t - now_s)
+                if diff <= 3600 and diff < best_diff:
+                    best_diff = diff
+                    best_slot = dict(
+                        temp=float(slot["temp"]),
+                        code=int(slot["code"]),
+                        day=bool(slot["day"]),
+                        stamp=slot_t,
+                    )
+            except (KeyError, TypeError, ValueError):
+                continue
+        return best_slot
+
+    def _load_cached(self):
+        if not self.cache_path or not os.path.exists(self.cache_path):
+            return
+        try:
+            with open(self.cache_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                self._cache = data
+        except Exception:
+            self._cache = {}
+            return
+        resolved = self._resolve_cached_reading()
+        if resolved is not None:
+            self.reading = resolved
+            volatile = bool(self._cache.get("volatile", False))
+            cadence = self.compute_cadence_seconds(volatile)
+            age = max(0.0, time.time() - float(self._cache.get("reading", {}).get("stamp", 0) or 0))
+            if age < cadence:
+                self.next_attempt = time.monotonic() + (cadence - age)
+
+    def refresh_if_due(self):
+        if self._cache:
+            resolved = self._resolve_cached_reading()
+            if resolved is not None and (self.reading is None or resolved["stamp"] != self.reading.get("stamp")):
+                self.reading = resolved
+        now = time.monotonic()
+        if now >= self.next_attempt and not self.isRunning():
+            self.next_attempt = now + 300
+            self.start()
+
+    def store_reading(self, reading):
+        self.reading = reading
+        volatile = bool(reading.get("volatile", self._cache.get("volatile", False)))
+        self.next_attempt = time.monotonic() + self.compute_cadence_seconds(volatile)
+
+    def wait_for_completion(self):
+        self.wait()
 
     def run(self):
         try:
-            # 1. Get Location
-            req = urllib.request.Request("http://ip-api.com/json/", headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req, timeout=5) as response:
-                ip_data = json.loads(response.read().decode())
-                lat = ip_data.get("lat")
-                lon = ip_data.get("lon")
-            
-            if lat and lon:
-                # 2. Get Weather
-                weather_url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current_weather=true&temperature_unit=celsius"
-                req2 = urllib.request.Request(weather_url, headers={'User-Agent': 'Mozilla/5.0'})
-                with urllib.request.urlopen(req2, timeout=5) as response2:
-                    weather_data = json.loads(response2.read().decode())
-                    current = weather_data.get("current_weather", {})
-                    self.weather_updated.emit({
-                        "temp": current.get("temperature", 0),
-                        "code": current.get("weathercode", 0)
-                    })
-        except Exception as e:
-            print("Weather fetch failed:", e)
+            def fetch(url):
+                req = urllib.request.Request(url, headers={"User-Agent": f"Dinoscreener/{APP_VERSION.lstrip('v')}"})
+                with urllib.request.urlopen(req, timeout=5) as response:
+                    return json.load(response)
+
+            now_s = time.time()
+            lat = self._cache.get("lat")
+            lon = self._cache.get("lon")
+            loc_stamp = float(self._cache.get("loc_stamp") or 0.0)
+            if not (isinstance(lat, (int, float)) and isinstance(lon, (int, float)) and (now_s - loc_stamp) < self.LOCATION_TTL_S):
+                location = fetch("https://ipinfo.io/json")
+                lat, lon = map(float, location["loc"].split(","))
+                if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                    return
+                loc_stamp = now_s
+
+            url = (
+                f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+                "&current=temperature_2m,weather_code,is_day"
+                "&hourly=temperature_2m,weather_code,is_day&forecast_hours=8&timeformat=unixtime"
+            )
+            payload = fetch(url)
+            current = payload["current"]
+            temp = float(current["temperature_2m"])
+            code = int(current["weather_code"])
+            day = bool(current.get("is_day", True))
+            stamp = float(current["time"])
+            if not (math.isfinite(temp) and -900 <= now_s - stamp <= 3600):
+                return
+
+            hourly_slots = []
+            hourly = payload.get("hourly") or {}
+            times = hourly.get("time") or []
+            temps = hourly.get("temperature_2m") or []
+            codes = hourly.get("weather_code") or []
+            days = hourly.get("is_day") or [True] * len(times)
+            for t_val, tmp_val, c_val, d_val in zip(times, temps, codes, days):
+                try:
+                    hourly_slots.append(dict(
+                        stamp=float(t_val),
+                        temp=float(tmp_val),
+                        code=int(c_val),
+                        day=bool(d_val),
+                    ))
+                except (TypeError, ValueError):
+                    continue
+
+            volatile = self._is_forecast_volatile(temp, code, hourly_slots, now_ts=now_s)
+            reading = dict(temp=temp, code=code, day=day, stamp=stamp, volatile=volatile)
+            self._cache = {
+                "lat": lat,
+                "lon": lon,
+                "loc_stamp": loc_stamp,
+                "reading": {"temp": temp, "code": code, "day": day, "stamp": stamp},
+                "hourly": hourly_slots,
+                "volatile": volatile,
+            }
+            try:
+                write_json_atomic(self.cache_path, self._cache)
+            except OSError:
+                pass
+            self.weather_updated.emit(reading)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return
 
 class SpatialStageFrame(QFrame):
     def __init__(self, parent=None):
@@ -1730,6 +2766,37 @@ class SpatialStageFrame(QFrame):
 def get_windows_accent_color():
     """Keep the demo's chosen slate accent independent of the Windows theme."""
     return "#92A4B8"
+
+
+def get_system_windows_accent_color(fallback="#0078D4"):
+    """Read the user's active Windows system accent color for the Rotary preset swatch."""
+    if sys.platform != "win32":
+        return fallback
+    try:
+        import winreg
+        for subkey, value_name, is_abgr in (
+            (r"Software\Microsoft\Windows\DWM", "AccentColor", True),
+            (r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent", "AccentColorMenu", True),
+            (r"Software\Microsoft\Windows\DWM", "ColorizationColor", False),
+        ):
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey) as key:
+                    val, _ = winreg.QueryValueEx(key, value_name)
+                if isinstance(val, int):
+                    if is_abgr:
+                        r, g, b = val & 0xFF, (val >> 8) & 0xFF, (val >> 16) & 0xFF
+                    else:
+                        r, g, b = (val >> 16) & 0xFF, (val >> 8) & 0xFF, val & 0xFF
+                    col = QColor(r, g, b)
+                    if col.lightnessF() < 0.35:
+                        h, s, _, a = col.getHslF()
+                        col = QColor.fromHslF(max(0.0, h), max(0.0, s), 0.42, a)
+                    return col.name().upper()
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return fallback
 
 
 if sys.platform == "win32":
@@ -1899,8 +2966,14 @@ def get_or_create_chevron_icon():
     return temp_path
 
 
+_DUOTONE_ICON_CACHE = {}
+
+
 def get_or_create_fullscreen_duotone_icon(accent_hex):
     accent_hex = "#92A4B8"
+    cached = _DUOTONE_ICON_CACHE.get(("fs", accent_hex))
+    if cached is not None:
+        return cached
     import tempfile
     clean_col = accent_hex.replace("#", "")
     temp_path = os.path.join(tempfile.gettempdir(), f"dinoscreener_fs_duotone_{clean_col}.svg").replace("\\", "/")
@@ -1940,11 +3013,15 @@ def get_or_create_fullscreen_duotone_icon(accent_hex):
         p.drawRoundedRect(QRectF(10.5 * s, 10.5 * s, 3 * s, 3 * s), 0.8 * s, 0.8 * s)
         p.end()
         icon.addPixmap(pix)
+    _DUOTONE_ICON_CACHE[("fs", accent_hex)] = icon
     return icon
 
 
 def get_or_create_info_duotone_icon(accent_hex):
     accent_hex = "#92A4B8"
+    cached = _DUOTONE_ICON_CACHE.get(("info", accent_hex))
+    if cached is not None:
+        return cached
     import tempfile
     clean_col = accent_hex.replace("#", "")
     temp_path = os.path.join(tempfile.gettempdir(), f"dinoscreener_info_duotone_{clean_col}.svg").replace("\\", "/")
@@ -1978,6 +3055,7 @@ def get_or_create_info_duotone_icon(accent_hex):
         p.drawLine(QPointF(12 * s, 11 * s), QPointF(12 * s, 16.5 * s))
         p.end()
         icon.addPixmap(pix)
+    _DUOTONE_ICON_CACHE[("info", accent_hex)] = icon
     return icon
 
 
@@ -2013,14 +3091,14 @@ class CollapsibleModeCapsule(QFrame):
         super().__init__(parent)
         self.win_accent = win_accent
         self._current_mode = 0
-        self._modes = [
-            ("Flip Clock", 0),
-            ("Rotary Clock", 1),
-            ("Dino Runner", 2)
-        ]
+        self._modes = list(zip(MODE_NAMES, range(len(MODE_NAMES))))
         self._is_expanded = False
         self._collapsed_width = 152
-        self._expanded_width = 376
+        segment_width, segment_height = 118, 30
+        side_inset, vertical_inset, segment_gap = 7, 4, 4
+        self._expanded_width = (
+            len(MODE_NAMES) * segment_width + (len(MODE_NAMES) - 1) * segment_gap + 2 * side_inset
+        )
         self._width = self._collapsed_width
         
         self.setFixedHeight(38)
@@ -2034,11 +3112,12 @@ class CollapsibleModeCapsule(QFrame):
         
         self.stack = QStackedLayout(self)
         self.stack.setContentsMargins(0, 0, 0, 0)
-        self.stack.setStackingMode(QStackedLayout.StackingMode.StackOne)
+        self.stack.setStackingMode(QStackedLayout.StackingMode.StackAll)
         
         # --- Page 0: Collapsed Pill View ---
         self.collapsed_view = QWidget()
         self.collapsed_view.setStyleSheet('background: transparent;')
+        self.collapsed_view.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         col_layout = QHBoxLayout(self.collapsed_view)
         col_layout.setContentsMargins(18, 0, 18, 0)
         col_layout.setSpacing(0)
@@ -2058,19 +3137,31 @@ class CollapsibleModeCapsule(QFrame):
         col_layout.addWidget(self.lbl_mode_name)
         self.stack.addWidget(self.collapsed_view)
         
-        # --- Page 1: Expanded 3-Button View ---
-        self.expanded_view = QWidget()
+        # --- Page 1: Expanded View (centered inner strip clipped symmetrically during transitions) ---
+        self.expanded_page = QWidget()
+        self.expanded_page.setFixedHeight(38)
+        self.expanded_page.setStyleSheet('background: transparent;')
+        self.expanded_view = QWidget(self.expanded_page)
         self.expanded_view.setFixedSize(self._expanded_width, 38)
+        self.expanded_view.move((self.width() - self._expanded_width) // 2, 0)
         self.expanded_view.setStyleSheet('background: transparent;')
         exp_layout = QHBoxLayout(self.expanded_view)
-        exp_layout.setContentsMargins(7, 4, 7, 4)
-        exp_layout.setSpacing(4)
+        exp_layout.setContentsMargins(side_inset, vertical_inset, side_inset, vertical_inset)
+        exp_layout.setSpacing(segment_gap)
         
+        self.selection = QFrame(self.expanded_view)
+        self.selection.setFixedSize(segment_width, segment_height)
+        self.selection.setStyleSheet("background: rgba(210,218,228,0.12); border: 1px solid rgba(255,255,255,0.18); border-radius: 14px;")
+        self.selection.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.selection.move(side_inset, vertical_inset)
+        self.selection_slide = QPropertyAnimation(self.selection, b"pos", self)
+        self.selection_slide.setDuration(195)
+        self.selection_slide.setEasingCurve(QEasingCurve.Type.InOutSine)
         self.mode_buttons = []
         for label, idx in self._modes:
             btn = QPushButton(label)
             btn.setCheckable(True)
-            btn.setFixedSize(118, 30)
+            btn.setFixedSize(segment_width, segment_height)
             btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setStyleSheet("""
@@ -2090,10 +3181,10 @@ class CollapsibleModeCapsule(QFrame):
                     border-radius: 14px;
                 }
                 QPushButton:checked {
-                    background: rgba(210,218,228,0.12);
+                    background: transparent;
                     color: #92A4B8;
                     font-weight: 600;
-                    border: 1px solid rgba(255, 255, 255, 0.18);
+                    border: 1px solid transparent;
                     border-radius: 14px;
                 }
             """)
@@ -2101,13 +3192,19 @@ class CollapsibleModeCapsule(QFrame):
             exp_layout.addWidget(btn)
             self.mode_buttons.append(btn)
             
-        self.stack.addWidget(self.expanded_view)
-        self.stack.setAlignment(self.expanded_view, Qt.AlignmentFlag.AlignCenter)
+        self.stack.addWidget(self.expanded_page)
         self.stack.setCurrentIndex(0)
+        self.expanded_page.setVisible(False)
         
+        self._collapsed_opacity = QGraphicsOpacityEffect(self.collapsed_view)
+        self.collapsed_view.setGraphicsEffect(self._collapsed_opacity)
+        self._collapsed_opacity.setOpacity(1.0)
+        self._collapsed_opacity.setEnabled(False)
         self.opacity_effect = QGraphicsOpacityEffect(self.expanded_view)
-        # Width clipping reveals the native labels without an offscreen opacity layer.
+        self.expanded_view.setGraphicsEffect(self.opacity_effect)
         self.opacity_effect.setOpacity(1.0)
+        self.opacity_effect.setEnabled(False)
+        self._transition_glow_alpha = 1.0
         self.on_mode_changed = None
         self.on_width_changed = None
         self._anim_group = None
@@ -2128,12 +3225,13 @@ class CollapsibleModeCapsule(QFrame):
             paint_frosted_surface(glass, self, 19)
             glass.end()
         
-        # Do not render edge indicator glows in expanded 3-button view
-        if self._is_expanded:
+        glow_alpha = getattr(self, "_transition_glow_alpha", 0.0 if self._is_expanded else 1.0)
+        if glow_alpha <= 0.01:
             return
             
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setOpacity(max(0.0, min(1.0, glow_alpha)))
         
         w = float(self.width())
         h = float(self.height())
@@ -2156,8 +3254,8 @@ class CollapsibleModeCapsule(QFrame):
         # idx 0 (Flip Clock): ONLY Right indicator
         # idx 1 (Rotary Clock): BOTH Left and Right indicators
         # idx 2 (Dino Runner): ONLY Left indicator
-        show_left = (self._current_mode in [1, 2])
-        show_right = (self._current_mode in [0, 1])
+        show_left = self._current_mode > 0
+        show_right = self._current_mode < AMBIENT_ONLY
         
         # Vertical gradient fading the top and bottom tips smoothly into transparency
         v_grad_bloom = QLinearGradient(0, 9, 0, 29)
@@ -2229,18 +3327,62 @@ class CollapsibleModeCapsule(QFrame):
     def get_capsule_width(self):
         return self._width
 
+    @staticmethod
+    def _smooth_band(x, start_zero, end_one):
+        if start_zero == end_one:
+            return 1.0 if x >= end_one else 0.0
+        t = max(0.0, min(1.0, (x - start_zero) / (end_one - start_zero)))
+        return t * t * (3.0 - 2.0 * t)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, 'expanded_view'):
+            self.expanded_view.move((self.width() - self._expanded_width) // 2, 0)
+
     def set_capsule_width(self, w):
         self._width = w
         self.setFixedWidth(w)
+        offset_x = (self._expanded_width - w) // 2
+        self.expanded_view.move(-offset_x, 0)
         if not getattr(self, 'pin_open', False):
-            fraction = (w-self._collapsed_width)/(self._expanded_width-self._collapsed_width)
-            self.opacity_effect.setOpacity(max(0.0,min(1.0,fraction)))
+            span = max(1, self._expanded_width - self._collapsed_width)
+            fraction = max(0.0, min(1.0, (w - self._collapsed_width) / span))
+            if self._is_expanded:
+                col_alpha = self._smooth_band(fraction, 0.38, 0.0)
+                exp_alpha = max(0.02, self._smooth_band(fraction, 0.14, 0.85))
+            else:
+                exp_alpha = self._smooth_band(fraction, 0.58, 0.98)
+                col_alpha = self._smooth_band(fraction, 0.54, 0.05)
+            self._collapsed_opacity.setOpacity(col_alpha)
+            self.collapsed_view.setVisible(col_alpha > 0.005)
+            self.opacity_effect.setOpacity(exp_alpha)
+            self.expanded_page.setVisible(self._is_expanded or exp_alpha > 0.005)
+            self._transition_glow_alpha = col_alpha
+            if self.expanded_page.isVisible() and exp_alpha > 0.005 and w < self._expanded_width:
+                pill = QPainterPath()
+                pill.addRoundedRect(QRectF(offset_x + 2, 1, max(2, w - 4), self.height() - 2), 18.0, 18.0)
+                self.expanded_view.setMask(QRegion(pill.toFillPolygon().toPolygon()))
+            else:
+                self.expanded_view.clearMask()
+        else:
+            self.expanded_view.clearMask()
         if hasattr(self, 'on_width_changed') and callable(self.on_width_changed):
             self.on_width_changed(w)
 
     capsuleWidth = pyqtProperty(int, get_capsule_width, set_capsule_width)
 
     def set_current_mode(self, idx):
+        if getattr(self, "_current_mode", None) == idx and self.mode_buttons[idx].isChecked():
+            return
+        self.expanded_view.layout().activate()
+        target = self.mode_buttons[idx].pos()
+        self.selection_slide.stop()
+        if self._is_expanded and self.isVisible():
+            self.selection_slide.setStartValue(self.selection.pos())
+            self.selection_slide.setEndValue(target)
+            self.selection_slide.start()
+        else:
+            self.selection.move(target)
         self._current_mode = idx
         if 0 <= idx < len(self._modes):
             self.lbl_mode_name.setText(self._modes[idx][0])
@@ -2260,15 +3402,20 @@ class CollapsibleModeCapsule(QFrame):
         self.set_current_mode(idx)
         if self.on_mode_changed:
             self.on_mode_changed(idx)
-        self.collapse()
 
     def mousePressEvent(self, event):
         super().mousePressEvent(event)
+        parent = self.parentWidget()
+        if hasattr(parent, 'about_modal') and parent.about_modal.isVisible():
+            return
         if not self._is_expanded:
             self.expand()
 
     def enterEvent(self, event):
         super().enterEvent(event)
+        parent = self.parentWidget()
+        if hasattr(parent, 'about_modal') and parent.about_modal.isVisible():
+            return
         self.expand()
 
     def leaveEvent(self, event):
@@ -2281,9 +3428,19 @@ class CollapsibleModeCapsule(QFrame):
             self._anim_group.finished.connect(self._finish_width)
         self._anim_group.stop()
         self._is_expanded = expanded
+        self._collapsed_opacity.setEnabled(True)
+        self.opacity_effect.setEnabled(True)
+        self.expanded_page.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not expanded)
+        if not expanded:
+            for btn in self.mode_buttons:
+                btn.setAttribute(Qt.WidgetAttribute.WA_UnderMouse, False)
         self.stack.setCurrentIndex(1 if expanded else 0)
-        self._anim_group.setDuration(240 if expanded else 220)
-        self._anim_group.setEasingCurve(QEasingCurve.Type.OutQuart)
+        self.collapsed_view.setVisible(True)
+        self.expanded_page.setVisible(True)
+        self._anim_group.setDuration(240 if expanded else 260)
+        self._anim_group.setEasingCurve(
+            QEasingCurve.Type.OutCubic if expanded else QEasingCurve.Type.InOutSine
+        )
         self._anim_group.setStartValue(self.width())
         self._anim_group.setEndValue(self._expanded_width if expanded else self._collapsed_width)
         self._anim_group.start()
@@ -2297,8 +3454,23 @@ class CollapsibleModeCapsule(QFrame):
             self._animate_width(False)
 
     def _finish_width(self):
-        self.stack.setCurrentIndex(1 if self._is_expanded else 0)
-        self.opacity_effect.setOpacity(1.0)
+        self.expanded_view.clearMask()
+        self._collapsed_opacity.setEnabled(False)
+        self.opacity_effect.setEnabled(False)
+        if self._is_expanded:
+            self.stack.setCurrentIndex(1)
+            self.expanded_page.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+            self.expanded_page.setVisible(True)
+            self.collapsed_view.setVisible(False)
+            self.opacity_effect.setOpacity(1.0)
+            self._transition_glow_alpha = 0.0
+        else:
+            self.stack.setCurrentIndex(0)
+            self.collapsed_view.setVisible(True)
+            self._collapsed_opacity.setOpacity(1.0)
+            self.expanded_page.setVisible(False)
+            self._transition_glow_alpha = 1.0
+        self.update()
 
 
 
@@ -2401,14 +3573,24 @@ def scale_custom_wav(src_path, dst_path, volume=50):
             framerate = src.getframerate()
             nframes = src.getnframes()
             raw = src.readframes(nframes)
-        if sampwidth == 2:
-            count = len(raw) // 2
-            samples = struct.unpack(f'<{count}h', raw)
-            scaled = bytearray()
-            for s in samples:
-                val = int(s * gain)
-                val = max(-32767, min(32767, val))
-                scaled.extend(struct.pack('<h', val))
+        if sampwidth in (1, 2, 3, 4):
+            if sampwidth == 1:
+                scaled = bytes(max(0, min(255, int(128 + (b - 128) * gain))) for b in raw)
+            elif sampwidth == 2:
+                count = len(raw) // 2
+                samples = struct.unpack(f'<{count}h', raw[:count * 2])
+                scaled = struct.pack(f'<{count}h', *(max(-32767, min(32767, int(s * gain))) for s in samples))
+            elif sampwidth == 3:
+                scaled_buf = bytearray(len(raw) - (len(raw) % 3))
+                for off in range(0, len(scaled_buf), 3):
+                    val = int.from_bytes(raw[off:off + 3], 'little', signed=True)
+                    val = max(-8388607, min(8388607, int(val * gain)))
+                    scaled_buf[off:off + 3] = val.to_bytes(3, 'little', signed=True)
+                scaled = bytes(scaled_buf)
+            else:
+                count = len(raw) // 4
+                samples = struct.unpack(f'<{count}i', raw[:count * 4])
+                scaled = struct.pack(f'<{count}i', *(max(-2147483647, min(2147483647, int(s * gain))) for s in samples))
             os.makedirs(os.path.dirname(os.path.abspath(dst_path)), exist_ok=True)
             with wave.open(dst_path, 'wb') as dst:
                 dst.setnchannels(nchannels)
@@ -2421,15 +3603,39 @@ def scale_custom_wav(src_path, dst_path, volume=50):
     return src_path
 
 def get_chime_sound_path(preset="acoustic_bell", volume=50, custom_path=""):
-    cache_dir = os.path.join(os.path.expanduser("~"), ".dinoscreener")
-    os.makedirs(cache_dir, exist_ok=True)
-    
+    cache_dir = None
+    for candidate in (
+        os.path.join(os.path.expanduser("~"), ".dinoscreener"),
+        os.path.join(tempfile.gettempdir(), "dinoscreener"),
+    ):
+        try:
+            os.makedirs(candidate, exist_ok=True)
+            probe = os.path.join(candidate, ".write_test")
+            with open(probe, "wb"):
+                pass
+            os.unlink(probe)
+            cache_dir = candidate
+            break
+        except OSError:
+            continue
+
     if custom_path and os.path.exists(custom_path):
-        scaled_dst = os.path.join(cache_dir, f"custom_vol{volume}.wav")
-        if custom_path.lower().endswith(".wav"):
+        if custom_path.lower().endswith(".wav") and cache_dir:
+            try:
+                import hashlib
+                st = os.stat(custom_path)
+                sig = f"{os.path.abspath(custom_path)}|{st.st_mtime_ns}|{st.st_size}".encode("utf-8")
+                tag = hashlib.sha256(sig).hexdigest()[:10]
+            except OSError:
+                tag = "custom"
+            scaled_dst = os.path.join(cache_dir, f"custom_{tag}_vol{volume}.wav")
+            if os.path.exists(scaled_dst) and os.path.getsize(scaled_dst) > 44:
+                return scaled_dst
             return scale_custom_wav(custom_path, scaled_dst, volume)
         return custom_path
-        
+
+    if not cache_dir:
+        return ""
     target_filename = os.path.join(cache_dir, f"chime_{preset}_vol{volume}.wav")
     if not os.path.exists(target_filename) or os.path.getsize(target_filename) < 500:
         synthesize_preset_wav(preset, target_filename, volume)
@@ -2437,23 +3643,45 @@ def get_chime_sound_path(preset="acoustic_bell", volume=50, custom_path=""):
 
 def play_chime(preset="acoustic_bell", volume=50, custom_path=""):
     sound_path = get_chime_sound_path(preset=preset, volume=volume, custom_path=custom_path)
-    if not os.path.exists(sound_path):
+    if not sound_path or not os.path.exists(sound_path):
         return
     if sys.platform == "win32":
-        try:
-            import winsound
-            winsound.PlaySound(sound_path, winsound.SND_ASYNC | winsound.SND_FILENAME)
-            return
-        except Exception:
-            pass
+        if sound_path.lower().endswith(".wav"):
+            try:
+                import winsound
+                winsound.PlaySound(sound_path, winsound.SND_ASYNC | winsound.SND_FILENAME)
+                return
+            except Exception:
+                pass
+        else:
+            try:
+                winmm = ctypes.windll.winmm
+                winmm.mciSendStringW("close dinoscreener_chime", None, 0, None)
+                safe_path = sound_path.replace('"', "")
+                if winmm.mciSendStringW(f'open "{safe_path}" alias dinoscreener_chime', None, 0, None) == 0:
+                    mci_vol = int(max(0, min(1000, volume * 10)))
+                    winmm.mciSendStringW(f"setaudio dinoscreener_chime volume to {mci_vol}", None, 0, None)
+                    if winmm.mciSendStringW("play dinoscreener_chime", None, 0, None) == 0:
+                        return
+                    winmm.mciSendStringW("close dinoscreener_chime", None, 0, None)
+            except Exception:
+                pass
     # Linux fallback
     def _play_linux():
-        for player in ["paplay", "pw-play", "aplay", "ffplay -nodisp -autoexit"]:
+        is_wav = sound_path.lower().endswith(".wav")
+        players = (
+            ["paplay", "pw-play", "aplay", "ffplay -nodisp -autoexit", "mpv --no-video --really-quiet"]
+            if is_wav else
+            ["paplay", "pw-play", "ffplay -nodisp -autoexit", "mpv --no-video --really-quiet", "mpg123 -q"]
+        )
+        for player in players:
             cmd = player.split() + [sound_path]
+            if not shutil.which(cmd[0]):
+                continue
             try:
                 subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return
-            except FileNotFoundError:
+            except OSError:
                 continue
     threading.Thread(target=_play_linux, daemon=True).start()
 
@@ -2462,7 +3690,8 @@ def play_chime(preset="acoustic_bell", volume=50, custom_path=""):
 # IN-APP UPDATE CHECKER & DOWNLOAD WORKERS
 # ==========================================
 def parse_version_tuple(v_str):
-    nums = re.findall(r'\d+', str(v_str))
+    base = str(v_str).split('-', 1)[0]
+    nums = re.findall(r'\d+', base)
     return tuple(int(n) for n in nums) if nums else (0,)
 
 def is_newer_version(latest, current):
@@ -2472,57 +3701,106 @@ class UpdateCheckerWorker(QThread):
     update_result = pyqtSignal(bool, str, str, str) # has_update, latest_tag, body, download_url
     check_failed = pyqtSignal(str)
     
+    _lock = threading.Lock()
+    _next_check = 0.0
+    _result = None
+    _error = ""
+
     def run(self):
+        cls = type(self)
+        with cls._lock:
+            if time.monotonic() >= cls._next_check:
+                delay = 120
+                cls._result, cls._error = None, ""
+                try:
+                    cls._result = self.fetch_release()
+                except urllib.error.HTTPError as error:
+                    cls._error = str(error)
+                    if error.code in (403, 429):
+                        retry = error.headers.get("Retry-After", "")
+                        reset = error.headers.get("X-RateLimit-Reset", "")
+                        delay = max(delay, int(retry) if retry.isdecimal() else 0,
+                                    int(reset) - time.time() if reset.isdecimal() else 0)
+                        cls._error = "GitHub is limiting requests. Please try again later."
+                except Exception as error:
+                    cls._error = str(error)
+                cls._next_check = time.monotonic() + delay
+            result, error = cls._result, cls._error
+        if result is None:
+            self.check_failed.emit(error)
+        else:
+            self.update_result.emit(*result)
+
+    @staticmethod
+    def fetch_release(etag="", meta=None):
+        headers = {"User-Agent": "Dinoscreener-Screensaver"}
+        if etag:
+            headers["If-None-Match"] = etag
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{APP_GITHUB_REPO}/releases/latest",
+            headers=headers
+        )
         try:
-            req = urllib.request.Request(
-                f"https://api.github.com/repos/{APP_GITHUB_REPO}/releases/latest",
-                headers={"User-Agent": "Dinoscreener-Screensaver"}
-            )
             with urllib.request.urlopen(req, timeout=6) as resp:
+                if isinstance(meta, dict):
+                    meta["etag"] = resp.headers.get("ETag", "") or etag
+                    meta["not_modified"] = False
                 data = json.loads(resp.read().decode('utf-8'))
-                
-            latest_tag = data.get("tag_name", "")
-            body = data.get("body", "")
-            assets = data.get("assets", [])
-            
-            download_url = ""
-            if sys.platform == "win32":
+        except urllib.error.HTTPError as err:
+            if err.code == 304:
+                if isinstance(meta, dict):
+                    meta["etag"] = err.headers.get("ETag", "") or etag
+                    meta["not_modified"] = True
+                return False, "", "", ""
+            raise
+
+        latest_tag = data.get("tag_name", "")
+        if data.get("draft") or data.get("prerelease") or "android" in latest_tag.lower():
+            return False, "", "", ""
+        body = data.get("body", "")
+        assets = data.get("assets", [])
+
+        download_url = ""
+        if sys.platform == "win32":
+            for asset in assets:
+                name = asset.get("name", "").lower()
+                if name.endswith("windows.zip") or name.endswith(".zip"):
+                    download_url = asset.get("browser_download_url")
+                    break
+            if not download_url:
                 for asset in assets:
                     name = asset.get("name", "").lower()
-                    if name.endswith("windows.zip") or name.endswith(".zip"):
+                    if name.endswith(".scr") or name.endswith(".exe"):
                         download_url = asset.get("browser_download_url")
                         break
-                if not download_url:
-                    for asset in assets:
-                        name = asset.get("name", "").lower()
-                        if name.endswith(".scr") or name.endswith(".exe"):
-                            download_url = asset.get("browser_download_url")
-                            break
-            else:
-                for asset in assets:
-                    name = asset.get("name", "").lower()
-                    if "linux" in name:
-                        download_url = asset.get("browser_download_url")
-                        break
-            if not download_url and data.get("html_url"):
-                download_url = data.get("html_url")
-                
-            has_update = is_newer_version(latest_tag, APP_VERSION)
-            self.update_result.emit(has_update, latest_tag, body, download_url)
-        except Exception as e:
-            self.check_failed.emit(str(e))
+        else:
+            for asset in assets:
+                name = asset.get("name", "").lower()
+                if "linux" in name and (name.endswith((".tar.gz", ".tgz", ".zip")) or "." not in name):
+                    download_url = asset.get("browser_download_url")
+                    break
+
+        has_update = is_newer_version(latest_tag, APP_VERSION)
+        return has_update, latest_tag, body, download_url
 
 class DownloadWorker(QThread):
     progress = pyqtSignal(int, int) # downloaded, total
     finished = pyqtSignal(str) # downloaded file path
     failed = pyqtSignal(str)
     
-    def __init__(self, url):
-        super().__init__()
+    def __init__(self, url, parent=None):
+        super().__init__(parent)
         self.url = url
         
     def run(self):
         try:
+            import urllib.parse
+            parsed = urllib.parse.urlparse(self.url)
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme != "https" or not (
+                host == "github.com" or host.endswith(".github.com") or host.endswith(".githubusercontent.com")
+            ):
+                raise ValueError(f"Blocked untrusted download URL: {self.url}")
             temp_dir = os.path.join(tempfile.gettempdir(), "dinoscreener_update")
             os.makedirs(temp_dir, exist_ok=True)
             filename = self.url.split("/")[-1].split("?")[0]
@@ -2630,23 +3908,52 @@ class PaletteStrip(QWidget):
         self.setFixedHeight(22)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
+        self.gradient = QLinearGradient(0, 0, 1, 0)
+        self.gradient.setSpread(QLinearGradient.Spread.RepeatSpread)
+        for index, color in enumerate(self.colors):
+            start = index / len(self.colors)
+            end = (index + 1) / len(self.colors)
+            self.gradient.setColorAt(start, QColor(color))
+            self.gradient.setColorAt(end - 0.0015, QColor(color))
+        self.gradient.setColorAt(1, QColor(self.colors[0]))
+        self.travel = QVariantAnimation(self)
+        self.travel.setDuration(60000)
+        self.travel.setStartValue(0.0)
+        self.travel.setEndValue(1.0)
+        self.travel.setLoopCount(-1)
+        self.travel.valueChanged.connect(lambda _: self.update())
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.travel.start()
+
+    def hideEvent(self, event):
+        self.travel.stop()
+        super().hideEvent(event)
+
     def paintEvent(self, event):
+        bar = QRectF(self.rect()).adjusted(8, 8, -8, -8)
+        if bar.isEmpty():
+            return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        bar = QRectF(self.rect()).adjusted(8,8,-8,-8)
         path = QPainterPath()
-        path.addRoundedRect(bar,3,3)
+        path.addRoundedRect(bar, bar.height()/2, bar.height()/2)
         painter.setClipPath(path)
-        for index,color in enumerate(self.colors):
-            left = round(index*bar.width()/len(self.colors))
-            right = round((index+1)*bar.width()/len(self.colors))
-            painter.fillRect(QRectF(bar.left()+left,bar.top(),right-left,bar.height()), QColor(color))
+        phase = self.travel.currentValue()
+        painter.translate(bar.left() - phase * bar.width(), bar.top())
+        painter.scale(bar.width(), 1)
+        painter.fillRect(QRectF(phase, 0, 1, bar.height()), self.gradient)
         painter.end()
 
 
 class ResetDismissFilter(QObject):
     def eventFilter(self, watched, event):
         settings = self.parent()
+        if event.type() == QEvent.Type.MouseButtonPress:
+            field = QApplication.focusWidget()
+            if isinstance(field, PercentageField) and not field.rect().contains(field.mapFromGlobal(event.globalPosition().toPoint())):
+                field.clearFocus()
         if event.type() == QEvent.Type.MouseButtonPress and settings.reset_state == 1:
             buttons = [settings.reset_button]
             studio = getattr(settings,'studio',None)
@@ -2658,11 +3965,514 @@ class ResetDismissFilter(QObject):
         return False
 
 
-class AboutDialog(QDialog):
+def about_mode_badges():
+    row = QHBoxLayout()
+    row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    row.setSpacing(8)
+    for title, asset, tint in (
+        ("Dino Clock", "dino", "149, 216, 180"),
+        ("Flip Clock", "flip", "169, 190, 235"),
+        ("Rotary Clock", "rotary", "238, 189, 148"),
+        ("Ambient Mode", "ambient", "167, 162, 246"),
+    ):
+        badge = QFrame()
+        badge.setObjectName("modeBadge")
+        badge.setStyleSheet(f"QFrame#modeBadge {{background: rgba({tint}, 0.055); "
+                            f"border: 1px solid rgba({tint}, 0.19); border-radius: 8px;}}")
+        content = QHBoxLayout(badge)
+        content.setContentsMargins(7, 3, 7, 3)
+        content.setSpacing(6)
+        icon = QLabel()
+        icon.setFixedSize(19, 19)
+        artwork = QIcon(str(Path(__file__).parent / "ui-assets" / f"badge-{asset}.svg"))
+        icon.setPixmap(artwork.pixmap(icon.size(), icon.devicePixelRatioF()))
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        label = QLabel(title)
+        label.setObjectName("modeBadgeLabel")
+        label.setStyleSheet("background: transparent; color: #DFE2E5; font: 600 11px 'Google Sans Flex';")
+        content.addWidget(icon)
+        content.addWidget(label)
+        row.addWidget(badge)
+    return row
+
+
+class ConfettiOverlay(QWidget):
+    def __init__(self, button):
+        flags = (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
+                 Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowTransparentForInput |
+                 Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.in_studio = button.window().objectName() == "fullscreenStudioRoot"
+        super().__init__(button.window(), Qt.WindowType.Widget if self.in_studio else flags)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.bursts = []
+        self.dino = QIcon(str(Path(__file__).parent / "ui-assets" / "badge-dino.svg")).pixmap(32, 32)
+        self.spark = QPainterPath()
+        self.spark.moveTo(0, -1)
+        for x, y in ((.25,-.25),(1,0),(.25,.25),(0,1),(-.25,.25),(-1,0),(-.25,-.25)):
+            self.spark.lineTo(x, y)
+        self.spark.closeSubpath()
+        self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.timer.timeout.connect(self.advance)
+
+    def burst(self, button, number):
+        if self.in_studio:
+            self.setGeometry(self.parentWidget().rect())
+            self.raise_()
+        else:
+            self.setGeometry(button.screen().geometry())
+        origin = QPointF(self.mapFromGlobal(button.mapToGlobal(button.rect().center())))
+        rng = random.Random()
+        palette = PaletteStrip.colors
+        colors = rng.sample(palette, 5)
+        pieces = []
+        for index in range(54):
+            shape = rng.choice(("ribbon", "dot", "spark"))
+            if number % 5 == 0 and index < 6:
+                shape = "dino"
+            pieces.append((rng.uniform(0, self.width()), rng.uniform(.05, .92)*self.height(),
+                           rng.uniform(0, .12), rng.uniform(-5, 5), rng.uniform(3, 6),
+                           QColor(rng.choice(colors)), shape))
+        self.bursts = self.bursts[-5:]
+        self.bursts.append((time.monotonic(), origin, pieces))
+        if not self.timer.isActive():
+            self.timer.start(16)
+        self.show()
+        self.update()
+
+    def advance(self):
+        now = time.monotonic()
+        self.bursts = [burst for burst in self.bursts if now - burst[0] < 2.2]
+        if self.bursts:
+            self.update()
+        else:
+            self.timer.stop()
+            self.hide()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        now = time.monotonic()
+        for started, origin, pieces in self.bursts:
+            age = (now - started) / 2.2
+            for target_x, target_y, delay, spin, size, color, shape in pieces:
+                t = (age - delay) / (1 - delay)
+                if not 0 < t < 1:
+                    continue
+                spread = 1 - (1-t)**3
+                x = origin.x() + (target_x-origin.x())*spread + 12*t*math.sin(9*t+spin)
+                y = origin.y() + (target_y-origin.y())*spread + self.height()*(.7*t*t-.55*t)
+                p.save()
+                p.translate(x, y)
+                p.rotate(spin * (12 + 36*t))
+                p.setBrush(color)
+                p.setOpacity(min(1, (1-t)*4))
+                if shape == "dino":
+                    p.drawPixmap(QRectF(-8,-8,16,16), self.dino, QRectF(self.dino.rect()))
+                elif shape == "spark":
+                    p.scale(size, size)
+                    p.drawPath(self.spark)
+                elif shape == "dot":
+                    p.drawEllipse(QPointF(), size*.65, size*.65)
+                else:
+                    p.drawRoundedRect(QRectF(-size/2, -size, size, 2*size), 1, 1)
+                p.restore()
+
+
+class AboutLogoButton(NativePushButton):
+    def __init__(self):
+        super().__init__()
+        self.setAccessibleName("Celebrate with Dinoscreener")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAutoDefault(False)
+        self.confetti = None
+        self.tap_count = 0
+        self.clicked.connect(self.celebrate)
+
+    def celebrate(self):
+        if self.confetti is None:
+            self.confetti = ConfettiOverlay(self)
+        self.tap_count += 1
+        self.confetti.burst(self, self.tap_count)
+
+    def hideEvent(self, event):
+        if self.confetti is not None:
+            self.confetti.timer.stop()
+            self.confetti.bursts.clear()
+            self.confetti.close()
+            self.confetti = None
+        super().hideEvent(event)
+
+
+class ContentHeightAbout:
+    _manual_checks = []
+    _cooldown_until = 0.0
+
+    def check_updates_clicked(self, checked=False, *, automatic=False):
+        now = time.monotonic()
+        if getattr(self, "_checking", False):
+            return
+        if now < ContentHeightAbout._cooldown_until:
+            self.finish_update_check()
+            return
+        if not automatic:
+            recent = ContentHeightAbout._manual_checks
+            recent[:] = [started for started in recent if now - started < 30]
+            recent.append(now)
+            if len(recent) >= 3:
+                ContentHeightAbout._cooldown_until = now + 30
+                recent.clear()
+        self._checking = True
+        self._show_result_after = now + 3.5
+        self.lbl_status.setText("Checking for updates…")
+        self.btn_check.setEnabled(False)
+        self.btn_install.setEnabled(False)
+        self.material_loader.start()
+        worker = UpdateCheckerWorker(QApplication.instance())
+        worker.update_result.connect(self.queue_update_result)
+        worker.check_failed.connect(self.queue_update_error)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def queue_update_result(self, *result):
+        self.schedule_update_result(self.on_update_result, result)
+
+    def queue_update_error(self, error):
+        self.schedule_update_result(self.on_check_failed, (error,))
+
+    def schedule_update_result(self, callback, args):
+        self._pending_result = callback, args
+        delay = max(0, math.ceil((self._show_result_after - time.monotonic()) * 1000))
+        QTimer.singleShot(delay, Qt.TimerType.PreciseTimer, self.deliver_update_result)
+
+    def deliver_update_result(self):
+        callback, args = self._pending_result
+        del self._pending_result
+        self._checking = False
+        self.btn_install.setEnabled(True)
+        callback(*args)
+
+    def finish_update_check(self):
+        if getattr(self, "_checking", False) or not self.progress_bar.isHidden():
+            return
+        seconds = math.ceil(ContentHeightAbout._cooldown_until - time.monotonic())
+        self.btn_check.setEnabled(seconds <= 0)
+        self.btn_check.setText(f"Check again in {seconds}s" if seconds > 0 else "Check for Updates")
+        if seconds > 0:
+            if not hasattr(self, "_cooldown_timer"):
+                self._cooldown_timer = QTimer(self.btn_check)
+                self._cooldown_timer.setSingleShot(True)
+                self._cooldown_timer.timeout.connect(self.finish_update_check)
+            self._cooldown_timer.start(1000)
+
+    def install_update_clicked(self):
+        if not self.latest_download_url:
+            QDesktopServices.openUrl(QUrl(f"{APP_GITHUB_URL}/releases/latest"))
+            return
+        self.btn_install.setEnabled(False)
+        self.btn_check.setEnabled(False)
+        self.material_loader.stop()
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setValue(0)
+        self.lbl_status.setText(f"Downloading {self.latest_tag} from GitHub...")
+
+        self.down_worker = DownloadWorker(self.latest_download_url, QApplication.instance())
+        self.down_worker.progress.connect(self.on_download_progress)
+        self.down_worker.finished.connect(self.on_download_finished)
+        self.down_worker.failed.connect(self.on_download_failed)
+        self.down_worker.finished.connect(self.down_worker.deleteLater)
+        self.down_worker.start()
+
+    def on_download_progress(self, downloaded, total):
+        if total > 0:
+            pct = int((downloaded / total) * 100)
+            self.progress_bar.setValue(pct)
+            mb_down = downloaded / (1024 * 1024)
+            mb_tot = total / (1024 * 1024)
+            self.lbl_status.setText(f"Downloading {self.latest_tag}: {mb_down:.1f} MB / {mb_tot:.1f} MB ({pct}%)")
+        else:
+            mb_down = downloaded / (1024 * 1024)
+            self.lbl_status.setText(f"Downloading {self.latest_tag}: {mb_down:.1f} MB...")
+
+    def on_download_finished(self, downloaded_file):
+        self.progress_bar.setValue(100)
+        self.lbl_status.setText("Download complete! Applying update...")
+        self.apply_update(downloaded_file)
+
+    def on_download_failed(self, err_msg):
+        self.btn_install.setEnabled(True)
+        self.progress_bar.setVisible(False)
+        self.finish_update_check()
+        self.lbl_status.setText(f"Download failed: {err_msg}. Opening GitHub release...")
+        QDesktopServices.openUrl(QUrl(f"{APP_GITHUB_URL}/releases/latest"))
+
+    def apply_update(self, downloaded_file):
+        target_dir = os.path.dirname(os.path.abspath(downloaded_file))
+        new_bin_path = downloaded_file
+        lower_dl = downloaded_file.lower()
+        is_archive = lower_dl.endswith((".zip", ".tar.gz", ".tgz"))
+        if is_archive:
+            extract_dir = os.path.join(target_dir, "extracted")
+            try:
+                shutil.rmtree(extract_dir, ignore_errors=True)
+                os.makedirs(extract_dir, exist_ok=True)
+                extract_root = os.path.abspath(extract_dir)
+                if lower_dl.endswith(".zip"):
+                    with zipfile.ZipFile(downloaded_file, 'r') as zip_ref:
+                        for member in zip_ref.infolist():
+                            dest = os.path.abspath(os.path.join(extract_root, member.filename))
+                            if os.path.commonpath([extract_root, dest]) != extract_root:
+                                raise ValueError(f"Unsafe archive entry: {member.filename}")
+                            zip_ref.extract(member, extract_root)
+                else:
+                    import tarfile
+                    with tarfile.open(downloaded_file, 'r:gz') as tar_ref:
+                        for member in tar_ref.getmembers():
+                            dest = os.path.abspath(os.path.join(extract_root, member.name))
+                            if os.path.commonpath([extract_root, dest]) != extract_root:
+                                raise ValueError(f"Unsafe archive entry: {member.name}")
+                            if member.issym() or member.islnk():
+                                raise ValueError(f"Unsafe link entry: {member.name}")
+                        tar_ref.extractall(extract_root, filter="data")
+
+                new_bin_path = None
+                if sys.platform == "win32":
+                    prefer_scr = sys.executable.lower().endswith(".scr")
+                    candidates = []
+                    for root_dir, _, files in os.walk(extract_root):
+                        for f in sorted(files):
+                            if f.lower().endswith((".exe", ".scr")):
+                                candidates.append(os.path.join(root_dir, f))
+                    if candidates:
+                        ext = ".scr" if prefer_scr else ".exe"
+                        new_bin_path = next((p for p in candidates if p.lower().endswith(ext)), candidates[0])
+                else:
+                    linux_names = ("dinoscreener", "dinoscreener-linux-x86_64")
+                    for root_dir, _, files in os.walk(extract_root):
+                        for f in sorted(files):
+                            if f.lower() in linux_names:
+                                new_bin_path = os.path.join(root_dir, f)
+                                break
+                        if new_bin_path:
+                            break
+                if not new_bin_path:
+                    raise FileNotFoundError("No executable found inside update archive.")
+            except Exception as e:
+                self.progress_bar.setVisible(False)
+                self.btn_install.setEnabled(True)
+                self.finish_update_check()
+                self.lbl_status.setText(f"Update failed: {html.escape(str(e))}")
+                return
+
+        if not getattr(sys, 'frozen', False):
+            self.progress_bar.setVisible(False)
+            self.btn_install.setEnabled(True)
+            self.finish_update_check()
+            self.lbl_status.setText(
+                f"Update downloaded to:<br><code>{new_bin_path}</code><br>"
+                f"Since you are running from Python source, run <code>git pull</code> or execute the binary above."
+            )
+            return
+
+        current_exe = sys.executable
+        if sys.platform == "win32":
+            bat_path = os.path.join(tempfile.gettempdir(), "dinoscreener_apply.bat")
+            safe_src = new_bin_path.replace("%", "%%")
+            safe_dst = current_exe.replace("%", "%%")
+            with open(bat_path, "w", encoding="utf-8") as bat:
+                bat.write(f"""@echo off
+set /a tries=0
+timeout /t 1 /nobreak >nul
+:retry
+set /a tries+=1
+copy /y "{safe_src}" "{safe_dst}" >nul 2>&1
+if errorlevel 1 (
+    if %tries% GEQ 20 (
+        powershell -NoProfile -Command "Start-Process cmd -Verb RunAs -Wait -ArgumentList '/c copy /y ""{safe_src}"" ""{safe_dst}""'" >nul 2>&1
+        if errorlevel 1 (
+            explorer.exe /select,"{safe_src}"
+            del "%~f0"
+            exit /b 1
+        )
+        goto launched
+    )
+    timeout /t 1 /nobreak >nul
+    goto retry
+)
+:launched
+start "" "{safe_dst}" /c
+del "%~f0"
+""")
+            subprocess.Popen(["cmd.exe", "/c", bat_path], creationflags=0x08000000)
+            QApplication.quit()
+        else:
+            sh_path = os.path.join(tempfile.gettempdir(), "dinoscreener_apply.sh")
+            with open(sh_path, "w", encoding="utf-8") as sh:
+                sh.write(f"""#!/bin/sh
+sleep 1
+chmod +x "{new_bin_path}"
+cp -f "{new_bin_path}" "{current_exe}"
+"{current_exe}" --settings &
+rm -- "$0"
+""")
+            os.chmod(sh_path, 0o755)
+            subprocess.Popen(["/bin/sh", sh_path])
+            QApplication.quit()
+
+    def build_updates_card(self, btn_spacing=10, parent_card_pad=(16, 12, 16, 12)):
+        card_upd = QFrame()
+        card_upd.setObjectName("aboutCard")
+        card_upd.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
+        upd_layout = QVBoxLayout(card_upd)
+        upd_layout.setContentsMargins(*parent_card_pad)
+        upd_layout.setSpacing(7)
+
+        lbl_upd_head = QLabel("UPDATES")
+        lbl_upd_head.setStyleSheet("background: transparent; font-size: 10px; font-weight: 700; color: #858585; letter-spacing: 0.6px;")
+        upd_layout.addWidget(lbl_upd_head)
+
+        self.lbl_status = QLabel(f"✓ You're on the newest release (<b>{APP_VERSION}</b>).")
+        self.lbl_status.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_status.setWordWrap(True)
+        self.lbl_status.setStyleSheet("background: transparent; font-size: 11.5px; color: #E6E6E6;")
+        upd_layout.addWidget(self.lbl_status)
+
+        self.release_notes_box = QFrame()
+        self.release_notes_box.setObjectName("storyInnerBox")
+        notes_layout = QVBoxLayout(self.release_notes_box)
+        notes_layout.setContentsMargins(12, 8, 12, 9)
+        notes_layout.setSpacing(0)
+        self.lbl_release_notes = QLabel("")
+        self.lbl_release_notes.setObjectName("releaseNotesLabel")
+        self.lbl_release_notes.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_release_notes.setWordWrap(True)
+        self.lbl_release_notes.setStyleSheet("background: transparent; color: #C8D3DF; font-size: 11px;")
+        notes_layout.addWidget(self.lbl_release_notes)
+        self.release_notes_box.setVisible(False)
+        upd_layout.addWidget(self.release_notes_box)
+
+        self.material_loader = MaterialYouLoader(MATERIAL["primary"], self)
+        upd_layout.addWidget(self.material_loader)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setVisible(False)
+        upd_layout.addWidget(self.progress_bar)
+
+        upd_btn_row = QHBoxLayout()
+        upd_btn_row.setSpacing(btn_spacing)
+
+        self.btn_check = QPushButton("Check for Updates")
+        self.btn_check.setObjectName("glassBtn")
+        self.btn_check.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_check.clicked.connect(self.check_updates_clicked)
+        upd_btn_row.addWidget(self.btn_check, stretch=1)
+
+        self.btn_install = QPushButton("Download & Install")
+        self.btn_install.setObjectName("accentBtn")
+        self.btn_install.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_install.setVisible(False)
+        self.btn_install.clicked.connect(self.install_update_clicked)
+        upd_btn_row.addWidget(self.btn_install, stretch=1)
+
+        upd_layout.addLayout(upd_btn_row)
+        return card_upd
+
+    def on_update_result(self, has_update, latest_tag, body, download_url):
+        self.material_loader.stop()
+        self.finish_update_check()
+        self.latest_download_url = download_url
+        self.latest_tag = latest_tag
+        if has_update:
+            self.lbl_status.setText(f"<b>Update {html.escape(latest_tag)} available</b> · Current version is {APP_VERSION}.")
+            notes_html = format_release_notes(body)
+            self.lbl_release_notes.setText(notes_html)
+            self.release_notes_box.setVisible(bool(notes_html))
+            self.btn_install.setVisible(True)
+            self.btn_install.setText(f"Download & Install {latest_tag}")
+        else:
+            self.lbl_status.setText(f"✓ You are running the newest release (<b>{APP_VERSION}</b>).")
+            self.lbl_release_notes.setText("")
+            self.release_notes_box.setVisible(False)
+            self.btn_install.setVisible(False)
+        self._fit_height()
+        if getattr(self, "studio", None) and self.isVisible():
+            cache_frosted_backdrop(self, self.studio, self.pos())
+
+    def on_check_failed(self, err_msg):
+        self.material_loader.stop()
+        self.finish_update_check()
+        self.release_notes_box.setVisible(False)
+        self.lbl_status.setText(f"Could not connect to GitHub API: {err_msg}")
+        self._fit_height()
+
+    def _fit_height(self):
+        if not self.layout():
+            return
+        if not hasattr(self, "_about_scroll"):
+            self.setMinimumHeight(0)
+            self.setMaximumHeight(16777215)
+            layout = self.layout()
+            layout.activate()
+            height = layout.totalHeightForWidth(self.width())
+            target_h = height if height > 0 else layout.sizeHint().height()
+            self._about_content_height = target_h
+        else:
+            content = self._about_scroll.widget()
+            c_layout = content.layout()
+            c_layout.activate()
+            w = max(content.width(), self.width() - 14)
+            height = c_layout.totalHeightForWidth(w)
+            target_h = height if height > 0 else c_layout.sizeHint().height()
+            content.setMinimumSize(w, target_h)
+            self._about_content_height = target_h
+        limit = (self.studio.height() - 24) if getattr(self, "studio", None) else (
+            (self.screen().availableGeometry().height() - 40) if self.screen() else target_h
+        )
+        if limit > 120 and target_h > limit and not hasattr(self, "_about_scroll"):
+            content = QWidget()
+            content.setObjectName("aboutScrollContent")
+            content.setStyleSheet("QWidget#aboutScrollContent { background: transparent; }")
+            content.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            content.setLayout(self.layout())
+            content.setMinimumSize(self.width(), target_h)
+            self._about_scroll = QScrollArea(self)
+            self._about_scroll.setWidgetResizable(True)
+            self._about_scroll.setFrameShape(QFrame.Shape.NoFrame)
+            self._about_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+            self._about_scroll.viewport().setAutoFillBackground(False)
+            self._about_scroll.viewport().setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self._about_scroll.setWidget(content)
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(0, 0, 0, 0)
+            outer.addWidget(self._about_scroll)
+            self.setFixedWidth(self.width() + 14)
+            self.setFixedHeight(limit)
+        elif hasattr(self, "_about_scroll"):
+            self.setFixedHeight(min(limit, target_h) if limit > 120 else target_h)
+        else:
+            self.setFixedHeight(target_h)
+        if getattr(self, "studio", None):
+            self.move((self.studio.width() - self.width()) // 2,
+                      max(12, (self.studio.height() - self.height()) // 2))
+
+    def event(self, event):
+        handled = super().event(event)
+        if event.type() == QEvent.Type.Show and hasattr(self, "btn_check"):
+            self.finish_update_check()
+        if event.type() in (QEvent.Type.Show, QEvent.Type.LayoutRequest):
+            self._fit_height()
+        return handled
+
+
+class AboutDialog(ContentHeightAbout, QDialog):
     def __init__(self, parent=None, win_accent="#D0D0D0", auto_check=False):
         super().__init__(parent)
         self.setWindowTitle("About Dinoscreener")
-        self.setFixedSize(560, 680)
+        self.setFixedWidth(560)
         self.win_accent = win_accent
         self.contrast_text, self.hover_accent, self.press_accent = get_color_variants(self.win_accent)
         
@@ -2761,13 +4571,13 @@ class AboutDialog(QDialog):
         
         logo_row = QHBoxLayout()
         logo_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl_logo = QLabel()
+        lbl_logo = AboutLogoButton()
         lbl_logo.setFixedSize(54, 54)
-        lbl_logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_logo.setIconSize(lbl_logo.size())
         lbl_logo_bg = "rgba(26, 26, 26, 0.50)" if self.is_dwm_active else "#1A1A1A"
         lbl_logo.setStyleSheet("background: transparent; border: none; padding: 0px;")
         if hasattr(self, 'logo_path') and os.path.exists(self.logo_path):
-            lbl_logo.setPixmap(get_rounded_pixmap(self.logo_path, size=54, radius=14, dpr=lbl_logo.devicePixelRatioF()))
+            lbl_logo.setIcon(QIcon(get_rounded_pixmap(self.logo_path, size=54, radius=14, dpr=lbl_logo.devicePixelRatioF())))
         logo_row.addWidget(lbl_logo)
         header_box.addLayout(logo_row)
         
@@ -2792,7 +4602,7 @@ class AboutDialog(QDialog):
         title_row.addWidget(lbl_ver)
         header_box.addLayout(title_row)
         
-        lbl_author = QLabel("Built by <b>Kushal :)</b> 👋 (@kushalarvindo)")
+        lbl_author = QLabel("Built by <b>Kushal :)</b> (@kushalarvindo)")
         lbl_author.setTextFormat(Qt.TextFormat.RichText)
         lbl_author.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lbl_author.setStyleSheet("font-size: 12px; color: #A8A8A8;")
@@ -2821,11 +4631,11 @@ class AboutDialog(QDialog):
             '<p style="margin: 0 0 10px 0; line-height: 1.54;">'
             "✦ Hi, I'm Kushal! 👋 I wanted a screensaver that was simple, neat, and actually fun to look at, so I built <b>Dinoscreener</b>.</p>"
             '<p style="margin: 0 0 10px 0; line-height: 1.54;">'
-            "✦ <b>3 cozy styles</b> in one: a playful <b>Jumping Dino</b>, a classic <b>Flip Clock</b>, and a clean <b>Rotary Clock</b> with your weather & battery.</p>"
+            "✦ <b>4 cozy styles</b> in one: a playful <b>Jumping Dino</b>, a classic <b>Flip Clock</b>, and a clean <b>Rotary Clock</b> (inspired from the Pixel Watch) with weather & battery + <b>Ambient Mode</b>.</p>"
             '<p style="margin: 0; line-height: 1.54; color: #A8A8A8;">'
             "Hope it makes your desk smile! Ideas are always welcome 😊</p>"
         )
-        lbl_story = QLabel(story_text)
+        lbl_story = QLabel(about_artwork(story_text))
         lbl_story.setTextFormat(Qt.TextFormat.RichText)
         lbl_story.setWordWrap(True)
         lbl_story.setStyleSheet("background: transparent; font-size: 11.5px; color: #D2D2D2;")
@@ -2833,65 +4643,11 @@ class AboutDialog(QDialog):
         story_layout.addWidget(inner_box)
         
         # Mode Pills Row (Symmetrically centered and evenly spaced)
-        pills_row = QHBoxLayout()
-        pills_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pills_row.setSpacing(10)
-        for icon_text in ["🦕 Chrome Dino", "⏱️ 3D Flip Clock", "⭕ Rotary Clock"]:
-            lbl_pill = QLabel(icon_text)
-            lbl_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lbl_pill.setFixedHeight(27)
-            lbl_pill.setStyleSheet("""
-                background: rgba(255, 255, 255, 0.04);
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 8px;
-                color: #A8A8A8;
-                font-size: 11px;
-                font-weight: 500;
-                padding: 0 14px;
-            """)
-            pills_row.addWidget(lbl_pill)
-        story_layout.addLayout(pills_row)
+        story_layout.addLayout(about_mode_badges())
         layout.addWidget(card_story)
         
         # 3. Card 2: Updates (Symmetrical Layout with Material You Loader)
-        card_upd = QFrame()
-        card_upd.setObjectName("aboutCard")
-        upd_layout = QVBoxLayout(card_upd)
-        upd_layout.setContentsMargins(18, 14, 18, 14)
-        upd_layout.setSpacing(10)
-        
-        lbl_upd_head = QLabel("UPDATES")
-        lbl_upd_head.setStyleSheet("background: transparent; font-size: 10px; font-weight: 700; color: #858585; letter-spacing: 0.6px;")
-        upd_layout.addWidget(lbl_upd_head)
-        
-        self.lbl_status = QLabel(f"✓ You're on the newest release (<b>{APP_VERSION}</b>).")
-        self.lbl_status.setTextFormat(Qt.TextFormat.RichText)
-        self.lbl_status.setStyleSheet("background: transparent; font-size: 11.5px; color: #E6E6E6;")
-        upd_layout.addWidget(self.lbl_status)
-        
-        self.material_loader = MaterialYouLoader(self.win_accent, self)
-        upd_layout.addWidget(self.material_loader)
-        
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setVisible(False)
-        upd_layout.addWidget(self.progress_bar)
-        
-        upd_btn_row = QHBoxLayout()
-        upd_btn_row.setSpacing(10)
-        
-        self.btn_check = QPushButton("Check for Updates")
-        self.btn_check.setObjectName("glassBtn")
-        self.btn_check.clicked.connect(self.check_updates_clicked)
-        upd_btn_row.addWidget(self.btn_check, stretch=1)
-        
-        self.btn_install = QPushButton("Download & Install")
-        self.btn_install.setObjectName("accentBtn")
-        self.btn_install.setVisible(False)
-        self.btn_install.clicked.connect(self.install_update_clicked)
-        upd_btn_row.addWidget(self.btn_install, stretch=1)
-        
-        upd_layout.addLayout(upd_btn_row)
-        layout.addWidget(card_upd)
+        layout.addWidget(self.build_updates_card(btn_spacing=10))
         layout.addWidget(PaletteStrip())
         
         # 4. Footer Row (Golden Ratio Balance & Outer Symmetry)
@@ -2917,126 +4673,7 @@ class AboutDialog(QDialog):
         
         polish_controls(self, MATERIAL['primary'])
         if auto_check:
-            self.check_updates_clicked()
-
-    def check_updates_clicked(self):
-        self.lbl_status.setText("Checking GitHub for the latest release...")
-        self.btn_check.setEnabled(False)
-        self.material_loader.start()
-        self.worker = UpdateCheckerWorker()
-        self.worker.update_result.connect(self.on_update_result)
-        self.worker.check_failed.connect(self.on_check_failed)
-        self.worker.start()
-
-    def on_update_result(self, has_update, latest_tag, body, download_url):
-        self.material_loader.stop()
-        self.btn_check.setEnabled(True)
-        self.latest_download_url = download_url
-        self.latest_tag = latest_tag
-        if has_update:
-            self.lbl_status.setText(f"🎉 <b>Update {latest_tag} available!</b> Current version is {APP_VERSION}.")
-            self.btn_install.setVisible(True)
-            self.btn_install.setText(f"Download & Install {latest_tag}")
-        else:
-            self.lbl_status.setText(f"✓ You are running the newest release (<b>{APP_VERSION}</b>).")
-            self.btn_install.setVisible(False)
-
-    def on_check_failed(self, err_msg):
-        self.material_loader.stop()
-        self.btn_check.setEnabled(True)
-        self.lbl_status.setText(f"Could not connect to GitHub API: {err_msg}")
-
-    def install_update_clicked(self):
-        if not self.latest_download_url:
-            QDesktopServices.openUrl(QUrl(f"{APP_GITHUB_URL}/releases/latest"))
-            return
-        self.btn_install.setEnabled(False)
-        self.btn_check.setEnabled(False)
-        self.material_loader.stop()
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setValue(0)
-        self.lbl_status.setText(f"Downloading {self.latest_tag} from GitHub...")
-        
-        self.down_worker = DownloadWorker(self.latest_download_url)
-        self.down_worker.progress.connect(self.on_download_progress)
-        self.down_worker.finished.connect(self.on_download_finished)
-        self.down_worker.failed.connect(self.on_download_failed)
-        self.down_worker.start()
-
-    def on_download_progress(self, downloaded, total):
-        if total > 0:
-            pct = int((downloaded / total) * 100)
-            self.progress_bar.setValue(pct)
-            mb_down = downloaded / (1024 * 1024)
-            mb_tot = total / (1024 * 1024)
-            self.lbl_status.setText(f"Downloading {self.latest_tag}: {mb_down:.1f} MB / {mb_tot:.1f} MB ({pct}%)")
-        else:
-            mb_down = downloaded / (1024 * 1024)
-            self.lbl_status.setText(f"Downloading {self.latest_tag}: {mb_down:.1f} MB...")
-
-    def on_download_finished(self, downloaded_file):
-        self.progress_bar.setValue(100)
-        self.lbl_status.setText("Download complete! Applying update...")
-        self.apply_update(downloaded_file)
-
-    def on_download_failed(self, err_msg):
-        self.btn_install.setEnabled(True)
-        self.btn_check.setEnabled(True)
-        self.progress_bar.setVisible(False)
-        self.lbl_status.setText(f"Download failed: {err_msg}. Opening GitHub release...")
-        QDesktopServices.openUrl(QUrl(f"{APP_GITHUB_URL}/releases/latest"))
-
-    def apply_update(self, downloaded_file):
-        target_dir = os.path.dirname(downloaded_file)
-        new_bin_path = downloaded_file
-        if downloaded_file.endswith(".zip"):
-            try:
-                with zipfile.ZipFile(downloaded_file, 'r') as zip_ref:
-                    zip_ref.extractall(target_dir)
-                for f in os.listdir(target_dir):
-                    if f.lower().endswith((".exe", ".scr")):
-                        new_bin_path = os.path.join(target_dir, f)
-                        break
-            except Exception as e:
-                print("Zip extract error:", e)
-
-        if not getattr(sys, 'frozen', False):
-            self.lbl_status.setText(
-                f"Update downloaded to:<br><code>{new_bin_path}</code><br>"
-                f"Since you are running from Python source, run <code>git pull</code> or execute the binary above."
-            )
-            return
-
-        current_exe = sys.executable
-        if sys.platform == "win32":
-            bat_path = os.path.join(tempfile.gettempdir(), "dinoscreener_apply.bat")
-            with open(bat_path, "w", encoding="utf-8") as bat:
-                bat.write(f"""@echo off
-timeout /t 1 /nobreak >nul
-:retry
-copy /y "{new_bin_path}" "{current_exe}" >nul 2>&1
-if errorlevel 1 (
-    timeout /t 1 /nobreak >nul
-    goto retry
-)
-start "" "{current_exe}" /c
-del "%~f0"
-""")
-            subprocess.Popen(["cmd.exe", "/c", bat_path], creationflags=0x08000000)
-            QApplication.quit()
-        else:
-            sh_path = os.path.join(tempfile.gettempdir(), "dinoscreener_apply.sh")
-            with open(sh_path, "w", encoding="utf-8") as sh:
-                sh.write(f"""#!/bin/sh
-sleep 1
-chmod +x "{new_bin_path}"
-cp -f "{new_bin_path}" "{current_exe}"
-"{current_exe}" --settings &
-rm -- "$0"
-""")
-            os.chmod(sh_path, 0o755)
-            subprocess.Popen(["/bin/sh", sh_path])
-            QApplication.quit()
+            self.check_updates_clicked(automatic=True)
 
     def paintEvent(self, event):
         opt = QStyleOption()
@@ -3078,6 +4715,8 @@ class SpatialGrabberBar(QWidget):
 
     def enterEvent(self, event):
         super().enterEvent(event)
+        if hasattr(self.studio, 'about_modal') and self.studio.about_modal.isVisible():
+            return
         self.hovered = True
         self.update()
         if self.edge == 'left':
@@ -3094,6 +4733,8 @@ class SpatialGrabberBar(QWidget):
 
     def mousePressEvent(self, event):
         super().mousePressEvent(event)
+        if hasattr(self.studio, 'about_modal') and self.studio.about_modal.isVisible():
+            return
         if self.edge == 'left':
             self.studio.set_left_drawer_open(not self.studio.left_open)
         elif self.edge == 'top':
@@ -3144,22 +4785,25 @@ class SpatialGrabberBar(QWidget):
         p.end()
 
 
-def cache_frosted_backdrop(surface, studio, position, neutral=False):
-    """Render only the panel region at quarter resolution, then cache a soft image.
-
-    Event-driven only: no screen grabs, pixel loops or blur work in paintEvent.
-    """
-    started = time.perf_counter()
-    scale = 4
-    width, height = max(1,surface.width()//scale), max(1,surface.height()//scale)
+def render_frost_sample(studio, position, width, height):
     image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
     image.fill(QColor('#000000'))
     painter = QPainter(image)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.scale(1/scale,1/scale)
-    painter.translate(-position.x(),-position.y())
-    studio.clock.render_clock_canvas(painter,studio.width(),studio.height())
+    painter.scale(0.25, 0.25)
+    painter.translate(-position.x(), -position.y())
+    studio.clock.render_clock_canvas(painter, studio.width(), studio.height())
     painter.end()
+    return image
+
+
+def cache_frosted_backdrop(surface, studio, position, neutral=False, sample=None):
+    started = time.perf_counter()
+    width, height = max(1, surface.width()//4), max(1, surface.height()//4)
+    if sample is None:
+        image = render_frost_sample(studio, position, width, height)
+    else:
+        image = sample.copy(position.x()//4, position.y()//4, width, height)
     # Cascaded smooth resampling is a bounded low-resolution tent filter.
     soft = image.scaled(max(1,width//4),max(1,height//4),Qt.AspectRatioMode.IgnoreAspectRatio,Qt.TransformationMode.SmoothTransformation)
     if neutral:
@@ -3307,14 +4951,14 @@ class StudioDrawer(QFrame):
         if self.card is None:
             return
         self.card.layout().activate()
-        hint = self.card.layout().minimumSize().expandedTo(self.card.sizeHint())
+        hint = self.card.layout().minimumSize().expandedTo(self.card.sizeHint()).expandedTo(self.card.minimumSize())
         self.fixed_w = max(self.fixed_w, hint.width()+24)
         self.fixed_h = max(120, hint.height()+24)
         self.setFixedSize(self.fixed_w, self.fixed_h)
 
 
 
-class StudioAboutModal(QFrame):
+class StudioAboutModal(ContentHeightAbout, QFrame):
     """
     In-Canvas Spatial Glass About Modal:
     Zero external Win32 dialogs, 100% stable frameless window activation,
@@ -3323,7 +4967,7 @@ class StudioAboutModal(QFrame):
     def __init__(self, studio):
         super().__init__(studio)
         self.studio = studio
-        self.setFixedSize(540, 640)
+        self.setFixedWidth(540)
         self.setObjectName("studioAboutModal")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         
@@ -3417,9 +5061,9 @@ class StudioAboutModal(QFrame):
         top_bar = QHBoxLayout()
         top_bar.setContentsMargins(0, 0, 0, 0)
         
-        btn_dummy = QWidget()
-        btn_dummy.setFixedSize(28, 28)
-        top_bar.addWidget(btn_dummy)
+        close_size = 36
+        top_bar.setSpacing(0)
+        top_bar.addSpacing(close_size)
         
         top_bar.addStretch()
         
@@ -3432,12 +5076,12 @@ class StudioAboutModal(QFrame):
             logo_path = os.path.join(sys._MEIPASS, "app_icon.png")
         self.logo_path = logo_path
         
-        lbl_logo = QLabel()
+        lbl_logo = AboutLogoButton()
         lbl_logo.setFixedSize(48, 48)
-        lbl_logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_logo.setIconSize(lbl_logo.size())
         lbl_logo.setStyleSheet("background: transparent; border: none; padding: 0px;")
         if os.path.exists(logo_path):
-            lbl_logo.setPixmap(get_rounded_pixmap(logo_path, size=48, radius=12, dpr=lbl_logo.devicePixelRatioF()))
+            lbl_logo.setIcon(QIcon(get_rounded_pixmap(logo_path, size=48, radius=12, dpr=lbl_logo.devicePixelRatioF())))
         logo_box = QHBoxLayout()
         logo_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
         logo_box.addWidget(lbl_logo)
@@ -3464,7 +5108,7 @@ class StudioAboutModal(QFrame):
         title_row.addWidget(lbl_ver)
         header_center.addLayout(title_row)
         
-        lbl_author = QLabel("Built by <b>Kushal :)</b> 👋 (@kushalarvindo)")
+        lbl_author = QLabel("Built by <b>Kushal :)</b> (@kushalarvindo)")
         lbl_author.setTextFormat(Qt.TextFormat.RichText)
         lbl_author.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lbl_author.setStyleSheet("font-size: 11.5px; color: #A8A8A8;")
@@ -3473,14 +5117,14 @@ class StudioAboutModal(QFrame):
         top_bar.addLayout(header_center)
         top_bar.addStretch()
         
-        btn_close_top = QPushButton("✕")
+        btn_close_top = QPushButton()
         btn_close_top.setObjectName("closeIconBtn")
-        btn_close_top.setFixedSize(36, 36)
+        btn_close_top.setFixedSize(close_size, close_size)
         btn_close_top.setAccessibleName('Close About')
         btn_close_top.setToolTip('Close About (Esc)')
         btn_close_top.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_close_top.clicked.connect(self.studio.hide_about)
-        top_bar.addWidget(btn_close_top)
+        top_bar.addWidget(btn_close_top, 0, Qt.AlignmentFlag.AlignTop)
         
         main_layout.addLayout(top_bar)
         
@@ -3505,78 +5149,22 @@ class StudioAboutModal(QFrame):
             '<p style="margin: 0 0 8px 0; line-height: 1.5;">'
             "✦ Hi, I'm Kushal! 👋 I wanted a screensaver that was simple, neat, and actually fun to look at, so I built <b>Dinoscreener</b>.</p>"
             '<p style="margin: 0 0 8px 0; line-height: 1.5;">'
-            "✦ <b>3 cozy styles</b> in one: a playful <b>Jumping Dino</b>, a classic <b>Flip Clock</b>, and a clean <b>Rotary Clock</b> with your weather & battery.</p>"
+            "✦ <b>4 cozy styles</b> in one: a playful <b>Jumping Dino</b>, a classic <b>Flip Clock</b>, and a clean <b>Rotary Clock</b> (inspired from the Pixel Watch) with weather & battery + <b>Ambient Mode</b>.</p>"
             '<p style="margin: 0; line-height: 1.5; color: #A8A8A8;">'
             "Hope it makes your desk smile! Ideas are always welcome 😊</p>"
         )
-        lbl_story = QLabel(story_text)
+        lbl_story = QLabel(about_artwork(story_text))
         lbl_story.setTextFormat(Qt.TextFormat.RichText)
         lbl_story.setWordWrap(True)
         lbl_story.setStyleSheet("background: transparent; font-size: 11px; color: #D2D2D2;")
         inner_layout.addWidget(lbl_story)
         story_layout.addWidget(inner_box)
         
-        pills_row = QHBoxLayout()
-        pills_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        pills_row.setSpacing(8)
-        for icon_text in ["🦕 Chrome Dino", "⏱️ 3D Flip Clock", "⭕ Rotary Clock"]:
-            lbl_pill = QLabel(icon_text)
-            lbl_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            lbl_pill.setFixedHeight(24)
-            lbl_pill.setStyleSheet("""
-                background: rgba(255, 255, 255, 0.04);
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 8px;
-                color: #A8A8A8;
-                font-size: 10.5px;
-                font-weight: 500;
-                padding: 0 10px;
-            """)
-            pills_row.addWidget(lbl_pill)
-        story_layout.addLayout(pills_row)
+        story_layout.addLayout(about_mode_badges())
         main_layout.addWidget(card_story)
         
         # 2. Card 2: Status & Updates
-        card_upd = QFrame()
-        card_upd.setObjectName("aboutCard")
-        upd_layout = QVBoxLayout(card_upd)
-        upd_layout.setContentsMargins(16, 12, 16, 12)
-        upd_layout.setSpacing(8)
-        
-        lbl_upd_head = QLabel("UPDATES")
-        lbl_upd_head.setStyleSheet("background: transparent; font-size: 10px; font-weight: 700; color: #858585; letter-spacing: 0.6px;")
-        upd_layout.addWidget(lbl_upd_head)
-        
-        self.lbl_status = QLabel(f"✓ You're on the newest release (<b>{APP_VERSION}</b>).")
-        self.lbl_status.setTextFormat(Qt.TextFormat.RichText)
-        self.lbl_status.setStyleSheet("background: transparent; font-size: 11.5px; color: #E6E6E6;")
-        upd_layout.addWidget(self.lbl_status)
-        
-        self.material_loader = MaterialYouLoader(self.win_accent, self)
-        upd_layout.addWidget(self.material_loader)
-        
-        self.progress_bar = QProgressBar()
-        self.progress_bar.setVisible(False)
-        upd_layout.addWidget(self.progress_bar)
-        
-        upd_btn_row = QHBoxLayout()
-        upd_btn_row.setSpacing(8)
-        
-        self.btn_check = QPushButton("Check for Updates")
-        self.btn_check.setObjectName("glassBtn")
-        self.btn_check.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_check.clicked.connect(self.check_updates_clicked)
-        upd_btn_row.addWidget(self.btn_check, stretch=1)
-        
-        self.btn_install = QPushButton("Download & Install")
-        self.btn_install.setObjectName("accentBtn")
-        self.btn_install.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_install.setVisible(False)
-        self.btn_install.clicked.connect(self.install_update_clicked)
-        upd_btn_row.addWidget(self.btn_install, stretch=1)
-        
-        upd_layout.addLayout(upd_btn_row)
-        main_layout.addWidget(card_upd)
+        main_layout.addWidget(self.build_updates_card(btn_spacing=8))
         main_layout.addWidget(PaletteStrip())
         
         # 3. Footer
@@ -3608,89 +5196,64 @@ class StudioAboutModal(QFrame):
         painter.end()
 
     def show_modal(self):
-        sw = self.studio.width()
-        sh = self.studio.height()
-        self.move((sw - self.width()) // 2, (sh - self.height()) // 2)
         if hasattr(self.studio.settings, 'latest_update_info') and self.studio.settings.latest_update_info:
             latest_tag, body, download_url = self.studio.settings.latest_update_info
             self.on_update_result(True, latest_tag, body, download_url)
+        self._fit_height()
         cache_frosted_backdrop(self,self.studio,self.pos())
+        if not hasattr(self, '_modal_opacity'):
+            self._modal_opacity = QGraphicsOpacityEffect(self)
+            self.setGraphicsEffect(self._modal_opacity)
+            self._modal_anim = QVariantAnimation(self)
+            self._modal_anim.setDuration(180)
+            self._modal_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._modal_anim.valueChanged.connect(self._on_modal_anim)
+            self._modal_anim.finished.connect(self._on_modal_anim_finished)
+        self._modal_closing = False
+        self._modal_target_y = (self.studio.height() - self.height()) // 2
+        self._modal_opacity.setOpacity(0.0)
+        self.move(self.x(), max(16, self._modal_target_y - 12))
         self.show()
         self.raise_()
         self.studio.action_dock.raise_()
         self.setFocus()
+        self._modal_anim.stop()
+        self._modal_anim.setStartValue(0.0)
+        self._modal_anim.setEndValue(1.0)
+        self._modal_anim.start()
+
+    def _on_modal_anim(self, val):
+        v = float(val)
+        self._modal_opacity.setOpacity(v)
+        target_y = getattr(self, '_modal_target_y', (self.studio.height() - self.height()) // 2)
+        self.move(self.x(), int(round(target_y - 12 * (1.0 - v))))
+
+    def _on_modal_anim_finished(self):
+        if getattr(self, '_modal_closing', False):
+            self._modal_closing = False
+            self.hide()
+            if hasattr(self.studio, 'setFocus'):
+                self.studio.setFocus()
 
     def hide_modal(self):
-        self.hide()
-        if hasattr(self.studio, 'setFocus'):
-            self.studio.setFocus()
-
-    def check_updates_clicked(self):
-        self.lbl_status.setText("Checking GitHub for the latest release...")
-        self.btn_check.setEnabled(False)
-        self.material_loader.start()
-        self.worker = UpdateCheckerWorker()
-        self.worker.update_result.connect(self.on_update_result)
-        self.worker.check_failed.connect(self.on_check_failed)
-        self.worker.start()
-
-    def on_update_result(self, has_update, latest_tag, body, download_url):
-        self.material_loader.stop()
-        self.btn_check.setEnabled(True)
-        self.latest_download_url = download_url
-        self.latest_tag = latest_tag
-        if has_update:
-            self.lbl_status.setText(f"🎉 <b>Update {latest_tag} available!</b> Current version is {APP_VERSION}.")
-            self.btn_install.setVisible(True)
-            self.btn_install.setText(f"Download & Install {latest_tag}")
-        else:
-            self.lbl_status.setText(f"✓ You are running the newest release (<b>{APP_VERSION}</b>).")
-            self.btn_install.setVisible(False)
-
-    def on_check_failed(self, err_msg):
-        self.material_loader.stop()
-        self.btn_check.setEnabled(True)
-        self.lbl_status.setText(f"Could not connect to GitHub API: {err_msg}")
-
-    def install_update_clicked(self):
-        if not self.latest_download_url:
-            QDesktopServices.openUrl(QUrl(f"{APP_GITHUB_URL}/releases/latest"))
+        if not hasattr(self, '_modal_anim') or not self.isVisible():
+            self.hide()
+            if hasattr(self.studio, 'setFocus'):
+                self.studio.setFocus()
             return
-        self.btn_install.setEnabled(False)
-        self.btn_check.setEnabled(False)
-        self.material_loader.stop()
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setValue(0)
-        self.lbl_status.setText(f"Downloading {self.latest_tag} from GitHub...")
-        
-        self.down_worker = DownloadWorker(self.latest_download_url)
-        self.down_worker.progress.connect(self.on_download_progress)
-        self.down_worker.finished.connect(self.on_download_finished)
-        self.down_worker.failed.connect(self.on_download_failed)
-        self.down_worker.start()
-
-    def on_download_progress(self, downloaded, total):
-        if total > 0:
-            pct = int((downloaded / total) * 100)
-            self.progress_bar.setValue(pct)
-            mb_down = downloaded / (1024 * 1024)
-            mb_tot = total / (1024 * 1024)
-            self.lbl_status.setText(f"Downloading {self.latest_tag}: {mb_down:.1f} MB / {mb_tot:.1f} MB ({pct}%)")
-        else:
-            mb_down = downloaded / (1024 * 1024)
-            self.lbl_status.setText(f"Downloading {self.latest_tag}: {mb_down:.1f} MB...")
-
-    def on_download_finished(self, downloaded_file):
-        self.progress_bar.setValue(100)
-        self.lbl_status.setText("Download complete! Applying update...")
-        dlg = AboutDialog(self, win_accent=self.win_accent, auto_check=False)
-        dlg.apply_update(downloaded_file)
+        self._modal_closing = True
+        self._modal_target_y = (self.studio.height() - self.height()) // 2
+        self._modal_anim.stop()
+        self._modal_anim.setStartValue(self._modal_opacity.opacity())
+        self._modal_anim.setEndValue(0.0)
+        self._modal_anim.start()
 
 
 class StudioInfoButton(QPushButton):
     def __init__(self, studio):
         super().__init__(studio)
         self.studio = studio
+        self._has_update = False
         self.setFixedSize(42, 42)
         self.setObjectName("studioInfoBtn")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -3706,6 +5269,14 @@ class StudioInfoButton(QPushButton):
         """)
         self.clicked.connect(self.studio.toggle_about)
 
+    def set_has_update(self, available):
+        available = bool(available)
+        if self._has_update == available:
+            return
+        self._has_update = available
+        self.setToolTip("About, version & updates (Update available)" if available else "About, version & updates")
+        self.update()
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -3717,6 +5288,13 @@ class StudioInfoButton(QPushButton):
         p.drawEllipse(QRectF(1.0, 1.0, w - 2.0, h - 2.0))
         p.end()
         super().paintEvent(event)
+        if self._has_update:
+            dot_p = QPainter(self)
+            dot_p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            dot_p.setBrush(QColor(self.studio.win_accent or MATERIAL['primary']))
+            dot_p.setPen(QPen(QColor(24, 25, 28), 1.5))
+            dot_p.drawEllipse(QRectF(w - 11.5, 5.5, 7.0, 7.0))
+            dot_p.end()
 
 
 class StudioActionDock(QFrame):
@@ -3737,20 +5315,21 @@ class StudioActionDock(QFrame):
             }
         """)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 4, 10, 4)
-        layout.setSpacing(8)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(6)
         
         # 1. Reset Defaults
         self.btn_reset = QPushButton("Reset Defaults")
+        self.btn_reset.setFixedSize(132, 32)
         self.btn_reset.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_reset.setStyleSheet("""
             QPushButton {
                 background: transparent;
                 color: #A8A8A8;
                 border: none;
-                border-radius: 12px;
-                padding: 4px 8px;
-                font-size: 11px;
+                border-radius: 8px;
+                padding: 0px;
+                font-size: 11.5px;
                 font-weight: 500;
             }
             QPushButton:hover {
@@ -3763,16 +5342,17 @@ class StudioActionDock(QFrame):
         
         # 2. Apply button
         self.btn_apply = QPushButton("Apply")
+        self.btn_apply.setFixedSize(94, 32)
         self.btn_apply.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_apply.setStyleSheet(f"""
             QPushButton {{
                 background-color: {self.studio.win_accent};
                 color: {self.studio.contrast_text};
                 border: 1px solid rgba(255, 255, 255, 0.20);
-                border-radius: 15px;
+                border-radius: 8px;
                 font-weight: 600;
                 font-size: 11.5px;
-                padding: 5px 18px;
+                padding: 0px;
             }}
             QPushButton:hover {{
                 background-color: {self.studio.hover_accent};
@@ -3783,6 +5363,7 @@ class StudioActionDock(QFrame):
         
         # 3. Exit button
         self.btn_exit = QPushButton("Exit")
+        self.btn_exit.setFixedSize(80, 32)
         self.btn_exit.setToolTip("Return to settings (F11)")
         self.btn_exit.setAccessibleName("Exit fullscreen Studio")
         self.btn_exit.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -3791,10 +5372,10 @@ class StudioActionDock(QFrame):
                 background: rgba(255, 255, 255, 0.08);
                 color: #D2D2D2;
                 border: 1px solid rgba(255, 255, 255, 0.14);
-                border-radius: 15px;
+                border-radius: 8px;
                 font-weight: 500;
                 font-size: 11.5px;
-                padding: 5px 14px;
+                padding: 0px;
             }
             QPushButton:hover {
                 background: rgba(255, 255, 255, 0.16);
@@ -3805,11 +5386,24 @@ class StudioActionDock(QFrame):
         self.btn_exit.clicked.connect(self.studio.close_studio)
         layout.addWidget(self.btn_exit)
 
+    def configure_dock_buttons(self):
+        """Restore concentric rounded-rectangle radii and uniform Studio icon sizing after polish_controls."""
+        for button, width, spec in (
+            (self.btn_reset, 132, (False, True, 8)),
+            (self.btn_apply, 94, (True, False, 8)),
+            (self.btn_exit, 80, (False, False, 8)),
+        ):
+            button.setFixedSize(width, 32)
+            button.setIconSize(QSize(16, 16))
+            button._material_surface = spec
+            button._bevel_key = None
+            button.update()
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         w, h = float(self.width()), float(self.height())
-        paint_frosted_surface(p, self, 22)
+        paint_frosted_surface(p, self, 14)
         p.end()
         super().paintEvent(event)
 
@@ -3846,10 +5440,13 @@ class FullscreenStudioMode(QWidget):
             show_weather=self.settings.show_weather_cb.isChecked(),
             show_battery=self.settings.show_battery_cb.isChecked(),
             use_fahrenheit=self.settings.fahrenheit_cb.isChecked(),
-            ambient_mode=self.settings.ambient_cb.isChecked(),
+            ambient_mode=self.settings.preview.ambient_preference,
+            flip_ambient_lock=self.settings.preview.flip_ambient_lock,
+            flip_ambient_mode=self.settings.preview.flip_ambient_mode,
             preview_mode=False,
             brightness=self.settings.bright_slider.value(),
             clock_style=self.settings.preview.clock_style,
+            full_config=self.settings.config,
             clock_scales=dict(self.settings.preview.clock_scales),
             use_24hr=self.settings.use_24hr_cb.isChecked(),
             leading_zeros=dict(self.settings.preview.leading_zeros),
@@ -3867,6 +5464,8 @@ class FullscreenStudioMode(QWidget):
             parent=self,
             studio_mode=True
         )
+        self.clock.last_clock_style = self.settings.preview.last_clock_style
+        self.clock.rainbow_cycle = self.settings.preview.rainbow_cycle
         self.clock.setMouseTracking(True)
         self.clock.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.clock.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -3874,8 +5473,10 @@ class FullscreenStudioMode(QWidget):
         
         # 2. Floating HUD Elements
         self.btn_info = StudioInfoButton(self)
+        self.btn_info.set_has_update(bool(getattr(self.settings, 'latest_update_info', None)))
         self.action_dock = StudioActionDock(self)
         polish_controls(self.action_dock, self.win_accent)
+        self.action_dock.configure_dock_buttons()
         
         self.mode_capsule = CollapsibleModeCapsule(win_accent=self.win_accent, parent=self)
         self.mode_capsule.studio_glass = True
@@ -3957,7 +5558,7 @@ class FullscreenStudioMode(QWidget):
                     drawer = getattr(self, edge+'_drawer')
                     if getattr(self, edge+'_open'):
                         child = drawer.childAt(drawer.mapFromGlobal(point))
-                        if isinstance(child,(NativePushButton,QCheckBox,QSlider,QComboBox)) and child.isEnabled():
+                        if isinstance(child,(NativePushButton,QCheckBox,QSlider,QComboBox,PercentageField)) and child.isEnabled():
                             receiver = child
                             break
                 self._drawer_mouse_receiver = receiver
@@ -3983,7 +5584,9 @@ class FullscreenStudioMode(QWidget):
         if event.button() != Qt.MouseButton.LeftButton:
             return super().eventFilter(watched, event)
         targets = [self.btn_info]
-        if not modal_open:
+        if modal_open:
+            targets.extend(self.about_modal.findChildren(NativePushButton))
+        else:
             targets.extend((self.action_dock.btn_reset, self.action_dock.btn_apply, self.action_dock.btn_exit))
             if capsule.stack.currentIndex() == 1:
                 targets.extend(capsule.mode_buttons)
@@ -3993,6 +5596,10 @@ class FullscreenStudioMode(QWidget):
         if target is None and inside_capsule and not modal_open:
             target = capsule
         if kind == QEvent.Type.MouseButtonPress:
+            focused = QApplication.focusWidget()
+            if isinstance(focused, PercentageField) and target is not None:
+                focused.commit()
+                focused.clearFocus()
             self._hud_pressed = target
             if target is not None:
                 if isinstance(target, (NativePushButton, QCheckBox)):
@@ -4014,15 +5621,18 @@ class FullscreenStudioMode(QWidget):
 
     def refresh_frosted_panels(self):
         if self._closing:return
+        sample = None
+        if self.clock.clock_style != 0:
+            sample = render_frost_sample(self, QPoint(), (self.width()+3)//4, (self.height()+3)//4)
         for surface in (self.mode_capsule, self.action_dock):
-            cache_frosted_backdrop(surface, self, surface.pos(), neutral=True)
+            cache_frosted_backdrop(surface, self, surface.pos(), neutral=True, sample=sample)
         for opened,drawer,animation in ((self.left_open,self.left_drawer,self.anim_left),(self.top_open,self.top_drawer,self.anim_top),(self.right_open,self.right_drawer,self.anim_right)):
             if opened:
                 # A debounced refresh during the slide must sample the final panel
                 # location, not its temporary off-screen animation position.
                 position = animation.endValue() if animation.state()==QPropertyAnimation.State.Running else drawer.pos()
-                cache_frosted_backdrop(drawer,self,position)
-        if self.about_modal.isVisible():cache_frosted_backdrop(self.about_modal,self,self.about_modal.pos())
+                cache_frosted_backdrop(drawer,self,position,sample=sample)
+        if self.about_modal.isVisible():cache_frosted_backdrop(self.about_modal,self,self.about_modal.pos(),sample=sample)
 
     def _recenter_mode_capsule(self, w=None):
         if w is None:
@@ -4038,8 +5648,6 @@ class FullscreenStudioMode(QWidget):
 
     def on_studio_mode_changed(self, idx):
         self.settings.set_mode(idx)
-        self.clock.clock_style = idx
-        self.clock.update()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -4069,7 +5677,7 @@ class FullscreenStudioMode(QWidget):
         self.right_grabber.raise_()
         
         if hasattr(self, 'about_modal'):
-            self.about_modal.move((sw - self.about_modal.width()) // 2, (sh - self.about_modal.height()) // 2)
+            self.about_modal._fit_height()
             if self.about_modal.isVisible():
                 self.about_modal.raise_()
         
@@ -4118,6 +5726,7 @@ class FullscreenStudioMode(QWidget):
         if open_state:
             self.set_left_drawer_open(False)
             self.set_right_drawer_open(False)
+            self.top_drawer.fit_content()
             
         self.top_open = open_state
         sw = self.width()
@@ -4157,6 +5766,8 @@ class FullscreenStudioMode(QWidget):
             self.action_dock.raise_()
 
     def handle_canvas_mouse_move(self, event):
+        if hasattr(self, 'about_modal') and self.about_modal.isVisible():
+            return
         pos = event.pos()
         sw = self.width()
         sh = self.height()
@@ -4166,6 +5777,15 @@ class FullscreenStudioMode(QWidget):
             self.set_top_drawer_open(True)
         elif pos.x() >= sw - 24:
             self.set_right_drawer_open(True)
+
+    def dragEnterEvent(self, event):
+        self.settings.dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        self.settings.dropEvent(event)
+        if hasattr(self, 'mode_capsule'):
+            self.mode_capsule.set_current_mode(self.clock.clock_style)
+        self.restore_apply_button()
 
     def mouseMoveEvent(self, event):
         self.handle_canvas_mouse_move(event)
@@ -4219,12 +5839,17 @@ class FullscreenStudioMode(QWidget):
         self.set_left_drawer_open(False)
         self.set_top_drawer_open(False)
         self.set_right_drawer_open(False)
+        if hasattr(self, 'action_dock'):
+            self.action_dock.hide()
         if hasattr(self, 'about_modal'):
             self.about_modal.show_modal()
 
     def hide_about(self):
         if hasattr(self, 'about_modal') and self.about_modal.isVisible():
             self.about_modal.hide_modal()
+        if hasattr(self, 'action_dock'):
+            self.action_dock.show()
+            self.action_dock.raise_()
 
     def changeEvent(self, event):
         if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
@@ -4233,44 +5858,65 @@ class FullscreenStudioMode(QWidget):
         super().changeEvent(event)
 
     def apply_clicked(self):
-        self.settings.save_config()
-        self.action_dock.btn_apply.setText("Saved")
-        self.action_dock.btn_apply.setStyleSheet("""
-            QPushButton {
-                background-color: #10B981;
-                color: #FFFFFF;
-                border: 1px solid rgba(255, 255, 255, 0.25);
-                border-radius: 15px;
-                font-weight: 600;
-                font-size: 11.5px;
-                padding: 5px 18px;
-            }
-        """)
-        self.apply_feedback_timer.start(1500)
+        if not self.settings.save_config():
+            return
+        self.apply_feedback_timer.stop()
+        self.set_apply_saved(True)
 
-    def restore_apply_button(self):
-        if hasattr(self, 'action_dock'):
-            self.action_dock.btn_apply.setText("Apply")
-            self.action_dock.btn_apply.setStyleSheet(f"""
+    def set_apply_saved(self, saved):
+        if not hasattr(self, 'action_dock'):
+            return
+        btn = self.action_dock.btn_apply
+        saved = bool(saved)
+        if bool(btn.property('savedState')) == saved and btn.text() == ('Saved' if saved else 'Apply'):
+            return
+        btn.setProperty('savedState', saved)
+        btn._bevel_key = None
+        if saved:
+            btn.setText("Saved")
+            btn.setIcon(action_icon("saved", None))
+            btn.setIconSize(QSize(16, 16))
+            btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #18342A;
+                    color: #86EFAC;
+                    border: 1px solid rgba(110, 231, 183, 0.38);
+                    border-radius: 8px;
+                    font-weight: 600;
+                    font-size: 11.5px;
+                    padding: 0px;
+                }
+            """)
+        else:
+            btn.setText("Apply")
+            btn.setIcon(action_icon("apply", None))
+            btn.setIconSize(QSize(16, 16))
+            btn.setStyleSheet(f"""
                 QPushButton {{
                     background-color: {self.win_accent};
                     color: {self.contrast_text};
                     border: 1px solid rgba(255, 255, 255, 0.20);
-                    border-radius: 15px;
+                    border-radius: 8px;
                     font-weight: 600;
                     font-size: 11.5px;
-                    padding: 5px 18px;
+                    padding: 0px;
                 }}
                 QPushButton:hover {{
                     background-color: {self.hover_accent};
                 }}
             """)
-            polish_controls(self.action_dock,self.win_accent)
+        btn.update()
+
+    def restore_apply_button(self):
+        self.set_apply_saved(False)
 
     def reset_defaults_clicked(self):
+        prev_state = self.settings.reset_state
         self.settings.request_reset()
-        self.settings.sync_studio_clock()
-        self.mode_capsule.set_current_mode(self.clock.clock_style)
+        if prev_state == 1:
+            self.settings.sync_studio_clock()
+            self.mode_capsule.set_current_mode(self.clock.clock_style)
+            self.restore_apply_button()
 
     def close_studio(self):
         if not self._closing:
@@ -4304,13 +5950,16 @@ class FullscreenStudioMode(QWidget):
         if hasattr(self, 'about_modal') and self.about_modal.isVisible():
             if event.key() in (Qt.Key.Key_Escape, Qt.Key.Key_Return, Qt.Key.Key_Space):
                 self.hide_about()
-                event.accept()
-                return
+            event.accept()
+            return
+        if event.key() in (Qt.Key.Key_Up, Qt.Key.Key_Down) and not self.about_modal.isVisible():
+            step = 1 if event.key() == Qt.Key.Key_Up else -1
+            self.settings.set_mode((self.clock.clock_style + step) % len(MODE_NAMES))
+            event.accept()
+            return
         if event.key() == Qt.Key.Key_Space:
-            new_val = not self.clock.show_bg
-            self.clock.show_bg = new_val
-            self.clock.update()
-            self.settings.ambient_cb.setChecked(new_val)
+            if not event.isAutoRepeat():
+                self.settings.preview.toggle_ambient()
             event.accept()
             return
         elif event.key() in (Qt.Key.Key_Escape, Qt.Key.Key_F11):
@@ -4330,12 +5979,296 @@ class FullscreenStudioMode(QWidget):
         super().keyPressEvent(event)
 
 
+class ZigzagDivider(QWidget):
+    def __init__(self, vertical_padding=0, straight=False):
+        super().__init__()
+        self._straight = straight
+        self.setFixedHeight((2 if straight else 9) + 2 * vertical_padding)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def paintEvent(self, event):
+        span = self.width() - 2
+        if span <= 0:
+            return
+        middle = self.height() / 2
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(153, 165, 179, 96), 1.6)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        if self._straight:
+            painter.setPen(pen)
+            painter.drawLine(QPointF(1, middle), QPointF(1 + span, middle))
+            return
+        # Fit complete teeth across the card so both ends align with the controls.
+        steps = max(2, 2 * round(span / 9))
+        path = QPainterPath(QPointF(1, middle - 1.5))
+        for step in range(1, steps + 1):
+            path.lineTo(1 + span * step / steps, middle + (1.5 if step % 2 else -1.5))
+        painter.strokePath(path, pen)
+
+
+def paint_speed_pill(widget, fill, outline, opacity=1.0):
+    painter = QPainter(widget)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    if opacity < 1.0:
+        painter.setOpacity(opacity)
+    bounds = QRectF(widget.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+    painter.setBrush(fill)
+    painter.setPen(QPen(outline, 1))
+    painter.drawRoundedRect(bounds, bounds.height() / 2, bounds.height() / 2)
+
+
+class OrbSpeedHighlight(QWidget):
+    def paintEvent(self, event):
+        parent = self.parentWidget()
+        opacity = getattr(parent, "_disabled_alpha", 1.0 if self.isEnabled() else 0.38)
+        paint_speed_pill(self, QColor(210, 218, 228, 31), QColor(173, 192, 214, 115), opacity)
+
+
+class OrbSpeedCapsule(QFrame):
+    def __init__(self):
+        super().__init__()
+        self.group = QButtonGroup(self)
+        self.highlight = OrbSpeedHighlight(self)
+        self.highlight.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.highlight.hide()
+        self.glide = QPropertyAnimation(self.highlight, b"geometry", self)
+        self.glide.setDuration(240)
+        self.glide.setEasingCurve(QEasingCurve.Type.InOutCubic)
+        self.group.buttonClicked.connect(lambda _: self.sync_highlight(animate=True))
+        self._disabled_alpha = 1.0
+        self._enable_anim = QVariantAnimation(self)
+        self._enable_anim.setDuration(160)
+        self._enable_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._enable_anim.valueChanged.connect(self._on_enable_alpha)
+
+    def _on_enable_alpha(self, value):
+        self._disabled_alpha = float(value)
+        self.update()
+        self.highlight.update()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.EnabledChange:
+            target = 1.0 if self.isEnabled() else 0.38
+            cursor = Qt.CursorShape.PointingHandCursor if self.isEnabled() else Qt.CursorShape.ArrowCursor
+            for btn in self.group.buttons():
+                btn.setCursor(cursor)
+            self._enable_anim.stop()
+            if self.isVisible() and self._disabled_alpha != target:
+                self._enable_anim.setStartValue(self._disabled_alpha)
+                self._enable_anim.setEndValue(target)
+                self._enable_anim.start()
+            else:
+                self._on_enable_alpha(target)
+
+    def paintEvent(self, event):
+        paint_speed_pill(self, QColor(255, 255, 255, 9), QColor(255, 255, 255, 41), self._disabled_alpha)
+
+    def sync_highlight(self, animate=False):
+        selected = self.group.checkedButton()
+        if selected is None or not self.isVisible():
+            return
+        self.glide.stop()
+        target = selected.geometry()
+        if animate and self.highlight.isVisible() and self.highlight.geometry() != target:
+            self.glide.setStartValue(self.highlight.geometry())
+            self.glide.setEndValue(target)
+            self.glide.start()
+        else:
+            self.highlight.setGeometry(target)
+            self.highlight.show()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.sync_highlight()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.sync_highlight()
+
+
+class OrbChangeReveal(QWidget):
+    height_changed = pyqtSignal()
+
+    def __init__(self, top_gap):
+        super().__init__()
+        self.top_gap = top_gap
+        self.row = QWidget(self)
+        self.expanded = False
+        self._row_height = 0
+        self._start = 0.0
+        self._target = 0.0
+        self._started = 0.0
+        self._frame = 0
+        self._period = 1 / 60
+        self._duration = 0.220
+        self._curve = QEasingCurve(QEasingCurve.Type.OutCubic)
+        self._running = False
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.timeout.connect(self._tick)
+        self.setFixedHeight(0)
+
+    def _measure_row(self):
+        w = self.width()
+        if w > 0 and self.row.hasHeightForWidth():
+            hint_h = self.row.heightForWidth(w)
+        else:
+            hint_h = self.row.sizeHint().height()
+        if hint_h > 0:
+            self._row_height = hint_h
+        return self._row_height
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        row_height = self._measure_row()
+        self.row.setGeometry(0, self.height() - row_height, self.width(), row_height)
+
+    def _repaint_owner(self):
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        parent.update()
+        win = parent.window()
+        if win is not None and win is not parent:
+            origin = parent.mapTo(win, QPoint(0, 0))
+            win.update(QRect(origin, parent.size()).adjusted(-4, -4, 4, 4))
+
+    def _apply_height(self, height):
+        h = int(round(height))
+        if h == self.height():
+            return
+        self.row.setVisible(h > 0)
+        self.setFixedHeight(h)
+        row_height = self._measure_row()
+        self.row.setGeometry(0, h - row_height, self.width(), row_height)
+        self._repaint_owner()
+        self.height_changed.emit()
+        if not self.expanded:
+            QTimer.singleShot(0, self._repaint_owner)
+
+    def _tick(self):
+        if not self._running:
+            return
+        elapsed = time.perf_counter() - self._started
+        progress = min(1.0, elapsed / self._duration)
+        eased = self._curve.valueForProgress(progress)
+        self._apply_height(self._start + (self._target - self._start) * eased)
+        if progress >= 1.0:
+            self._running = False
+            self._repaint_owner()
+            QTimer.singleShot(0, self._repaint_owner)
+            return
+        self._frame = max(self._frame + 1, int(elapsed / self._period) + 1)
+        remaining = self._started + self._frame * self._period - time.perf_counter()
+        self._timer.start(max(1, round(remaining * 1000)))
+
+    def set_expanded(self, expanded):
+        if expanded == self.expanded:
+            return False
+        self.expanded = expanded
+        self.row.setEnabled(expanded)
+        self._timer.stop()
+        self._running = False
+        target = float(self._measure_row() + self.top_gap) if expanded else 0.0
+        start = float(self.height())
+        if self.isVisible() and start != target:
+            hz = self.screen().refreshRate() if self.screen() else 60
+            self._period = 1.0 / max(60.0, min(360.0, hz or 60.0))
+            self._start = start
+            self._target = target
+            self._started = time.perf_counter()
+            self._frame = 0
+            self._running = True
+            self._tick()
+        else:
+            self._apply_height(target)
+            QTimer.singleShot(0, self._repaint_owner)
+        return True
+
+
+class OrbMotionPreview(QWidget):
+    def __init__(self, clock):
+        super().__init__()
+        self.setFixedSize(102, 16)
+        self.clock = clock
+        self.speed = 1.0
+        self.phase = 0.0
+        self.last_tick = 0.0
+        self.timer = QTimer(self)
+        self.timer.setInterval(33)
+        self.timer.timeout.connect(self.advance)
+
+    def advance(self):
+        now = time.monotonic()
+        self.phase = (self.phase + min(0.1, now - self.last_tick) * self.speed) % 2.4
+        self.last_tick = now
+        self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.last_tick = time.monotonic()
+        self.timer.start()
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        center = QPointF(self.width() / 2, self.height() / 2)
+        painter.setPen(Qt.PenStyle.NoPen)
+        self.clock.update_orb_colors()
+        for index, color in enumerate(self.clock.orb_colors):
+            wave = math.sin(math.tau * (self.phase / 2.4 - index / 3))
+            painter.setOpacity(0.83 + 0.17 * wave)
+            painter.setBrush(color)
+            painter.drawRoundedRect(
+                QRectF(center.x() - 50 + 36 * index, center.y() - 4, 28, 8), 4, 4
+            )
+
+
+class ModeSettingsPages(QStackedWidget):
+    height_changed = pyqtSignal()
+
+    def event(self, event):
+        handled = super().event(event)
+        if event.type() == QEvent.Type.LayoutRequest:
+            self.fit_mode()
+        return handled
+
+    def fit_mode(self, animate=False):
+        if self.count() != len(MODE_NAMES):
+            return
+        current = self.currentIndex()
+        # Flip and Dino share space under the scale row. Measure the other pages individually.
+        pages = (current,) if current in (1, AMBIENT_ONLY) else (0, 2)
+        for i in pages:
+            self.widget(i).ensurePolished()
+        frame = self.contentsMargins()
+        height = frame.top() + frame.bottom() + max(
+            max(self.widget(i).sizeHint().height(), self.widget(i).minimumSizeHint().height())
+            for i in pages
+        )
+        if self.minimumHeight() != height or self.maximumHeight() != height:
+            self.setFixedHeight(height)
+            self.height_changed.emit()
+
+
 class SettingsDialog(QDialog):
     def __init__(self, config_path):
         super().__init__()
+        launch_screen = QApplication.screenAt(QCursor.pos())
+        if launch_screen is not None:
+            self.setScreen(launch_screen)
+        self._center_on_first_show = True
         load_ui_font()
         self.setWindowTitle("Dinoscreener Settings")
-        self.setFixedSize(680, 760)
+        self.resize(680, 1)
         self.setAcceptDrops(True)
         
         # Subpixel ClearType Antialiased Font Hierarchy
@@ -4365,7 +6298,9 @@ class SettingsDialog(QDialog):
         bg_card = "rgba(26, 26, 26, 0.50)" if self.is_dwm_active else "#1A1A1A"
 
         # Spatial Studio Modern Glass Stylesheet (DWM Mica / Glass Blur with clean solid fallback)
+        self.setObjectName('settingsRoot')
         self.setStyleSheet(f"""
+            QToolTip {{ background: #292929; color: #F2F2F2; border: 1px solid #606060; padding: 7px; font: 11px "Google Sans Flex"; }}
             QDialog {{
                 background-color: {bg_dialog};
             }}
@@ -4500,12 +6435,8 @@ class SettingsDialog(QDialog):
         if self.saved_char_type == "Custom" and not self.saved_char_image:
             self.saved_char_type = "Dino"
             
-        bungee_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Bungee-Regular.ttf")
-        if getattr(sys, 'frozen', False):
-            bungee_path = os.path.join(sys._MEIPASS, "Bungee-Regular.ttf")
-        if os.path.exists(bungee_path):
-            QFontDatabase.addApplicationFont(bungee_path)
-            
+        load_clock_font()
+
         self.latest_update_info = None
         self.initUI()
         self.reset_state = 0
@@ -4514,12 +6445,11 @@ class SettingsDialog(QDialog):
         for switch in self.findChildren(VectorCheckBox):
             switch.toggled.connect(lambda checked: self.set_reset_state(0))
         polish_controls(self, self.win_accent)
-        self.setObjectName('settingsRoot')
-        self.setStyleSheet(self.styleSheet() + ' QToolTip { background: #292929; color: #F2F2F2; border: 1px solid #606060; padding: 7px; font: 11px "Google Sans Flex"; }')
+        self.pages.fit_mode()
         self.layout().activate()
         desired = self.size().expandedTo(self.layout().minimumSize())
         screen = self.screen().availableGeometry()
-        if desired.height() > screen.height()-80:
+        if desired.height() > screen.height()-80 or desired.width() > screen.width()-40:
             content = QWidget()
             content.setObjectName('settingsContent')
             content.setStyleSheet('QWidget#settingsContent { background: transparent; }')
@@ -4536,15 +6466,16 @@ class SettingsDialog(QDialog):
             outer = QVBoxLayout(self)
             outer.setContentsMargins(0,0,0,0)
             outer.addWidget(self.settings_scroll)
-            self.setFixedSize(desired.width()+18, max(400,screen.height()-80))
+            self.setFixedSize(min(desired.width()+18, max(400, screen.width()-40)), min(desired.height()+18, max(400, screen.height()-80)))
         else:
             self.setFixedSize(desired)
         self.installEventFilter(self)
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
         self.check_font_changed()
         self.check_char_changed()
         
         # Start background update check
-        self.bg_update_worker = UpdateCheckerWorker()
+        self.bg_update_worker = UpdateCheckerWorker(self)
         self.bg_update_worker.update_result.connect(self.on_bg_update_checked)
         self.bg_update_worker.start()
         
@@ -4584,14 +6515,22 @@ class SettingsDialog(QDialog):
             self.layout().activate()
             self.setFixedSize(self.size().expandedTo(self.layout().minimumSize()))
 
+        if self._center_on_first_show:
+            self._center_on_first_show = False
+            area = self.screen().availableGeometry()
+            frame = self.frameGeometry()
+            frame.moveCenter(area.center())
+            self.move(max(area.left(), frame.left()), max(area.top(), frame.top()))
+
     def eventFilter(self, obj, event):
         if event.type() == event.Type.KeyPress:
             if event.key() == Qt.Key.Key_Space:
                 if hasattr(self, 'ambient_cb'):
-                    self.ambient_cb.setChecked(not self.ambient_cb.isChecked())
+                    if not event.isAutoRepeat():
+                        self.preview.toggle_ambient()
                     return True
             elif event.key() == Qt.Key.Key_Up or event.key() == Qt.Key.Key_Down:
-                new_style = (self.preview.clock_style + (1 if event.key() == Qt.Key.Key_Up else -1)) % 3
+                new_style = (self.preview.clock_style + (1 if event.key() == Qt.Key.Key_Up else -1)) % len(MODE_NAMES)
                 self.set_mode(new_style)
                 return True
             elif event.key() in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
@@ -4610,14 +6549,17 @@ class SettingsDialog(QDialog):
             "show_battery": True,
             "use_fahrenheit": False,
             "ambient_mode": False,
+            "flip_ambient_lock": True,
+            "flip_ambient_mode": True,
             "strict_exit": False,
             "enable_win_key": False,
             "brightness": 100,
-            "clock_style": 0,
+            "clock_style": 2,
+            "last_clock_style": 2,
             "clock_scales": {"0": 0.45, "1": 0.45, "2": 0.45},
             "use_24hr": False,
             "leading_zero": False,
-            "leading_zeros": {"0": False, "1": False, "2": False},
+            "leading_zeros": {"0": False, "1": True, "2": False},
             "live_weather": False,
             "pixel_shift": False,
             "hourly_chime": False,
@@ -4628,38 +6570,65 @@ class SettingsDialog(QDialog):
             "ignore_media_keys": False,
             "dino_font": "Bungee",
             "character_type": "dino",
-            "custom_character_image": ""
+            "custom_character_image": "",
+            "orb_palette": "Deep Blue",
+            "orb_speed": "Gentle",
+            "orb_change_speed": "Gentle",
+            "orb_custom": "#7467dd",
+            "last_update_check": 0.0,
+            "last_notified_tag": "",
+            "update_etag": "",
         }
 
     def load_config(self):
         default_config = self.get_default_config()
         if os.path.exists(self.config_path):
             try:
-                with open(self.config_path, 'r') as f:
+                with open(self.config_path, 'r', encoding='utf-8') as f:
                     loaded = json.load(f)
+                if isinstance(loaded, dict):
                     if loaded.get("accent_color") in ["#0078D4", "#8F96BF", "#A5A9DE", "#a5a9de", "#D0D0D0", get_windows_accent_color(), None]:
                         loaded["accent_color"] = get_windows_accent_color()
-                    if "show_weather" not in loaded and "show_info" in loaded:
+                    if "show_weather" not in loaded and isinstance(loaded.get("show_info"), bool):
                         loaded["show_weather"] = loaded["show_info"]
-                    if "show_battery" not in loaded and "show_info" in loaded:
+                    if "show_battery" not in loaded and isinstance(loaded.get("show_info"), bool):
                         loaded["show_battery"] = loaded["show_info"]
-                    if "use_fahrenheit" not in loaded and "live_weather" in loaded:
+                    if "use_fahrenheit" not in loaded and isinstance(loaded.get("live_weather"), bool):
                         loaded["use_fahrenheit"] = loaded["live_weather"]
-                    default_config.update(loaded)
+                    if "leading_zero" in loaded and "leading_zeros" not in loaded:
+                        loaded["leading_zeros"] = loaded["leading_zero"]
+                    default_config = sanitize_desktop_config(default_config, loaded)
             except Exception:
                 pass
         return default_config
 
     def save_config(self):
+        fields = list(self.findChildren(PercentageField))
+        if getattr(self, "studio", None) is not None:
+            fields.extend(self.studio.findChildren(PercentageField))
+        for field in fields:
+            if field.hasFocus():
+                field.commit()
+                field.clearFocus()
+        if hasattr(self, "idle_delay"):
+            try:
+                linux_idle.configure(self.idle_delay.currentData())
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                self.idle_status.setText(f"Couldn’t apply the idle timer. {exc}")
+                self.idle_status.show()
+                return False
         self.config["show_weather"] = self.show_weather_cb.isChecked()
         self.config["show_battery"] = self.show_battery_cb.isChecked()
         self.config["use_fahrenheit"] = self.fahrenheit_cb.isChecked()
         self.config["show_info"] = self.show_weather_cb.isChecked() or self.show_battery_cb.isChecked()
-        self.config["ambient_mode"] = self.ambient_cb.isChecked()
+        self.config["ambient_mode"] = self.preview.ambient_preference
+        self.config["flip_ambient_lock"] = self.preview.flip_ambient_lock
+        self.config["flip_ambient_mode"] = self.preview.flip_ambient_mode
         self.config["strict_exit"] = self.strict_cb.isChecked()
         self.config["enable_win_key"] = self.win_cb.isChecked()
         self.config["brightness"] = self.bright_slider.value()
         self.config["clock_style"] = self.preview.clock_style
+        self.config["last_clock_style"] = self.preview.last_clock_style
         self.config["clock_scales"] = self.preview.clock_scales
         self.config["use_24hr"] = self.use_24hr_cb.isChecked()
         self.config["leading_zeros"] = self.preview.leading_zeros
@@ -4669,37 +6638,41 @@ class SettingsDialog(QDialog):
         self.config["chime_volume"] = self.chime_vol_slider.value() if hasattr(self, 'chime_vol_slider') else 45
         self.config["custom_chime_path"] = getattr(self, "custom_chime_path", "")
         self.config["primary_font"] = getattr(self, 'primary_font', "")
-        self.config["ignore_media_keys"] = self.ignore_media_cb.isChecked()
+        self.config["ignore_media_keys"] = self.media_key_preference
         self.config["dino_font"] = getattr(self.preview, 'dino_font', "Bungee")
         self.config["character_type"] = getattr(self.preview, 'character_type', "dino")
         self.config["custom_character_image"] = getattr(self, 'custom_character_image', "")
-        
-        dir_name = os.path.dirname(self.config_path)
-        if dir_name:
-            os.makedirs(dir_name, exist_ok=True)
-        with open(self.config_path, 'w') as f:
-            json.dump(self.config, f, indent=4)
+
+        write_json_atomic(self.config_path, self.config, indent=4)
+        return True
+
+    def _prepare_exit(self):
+        if hasattr(self, 'studio') and self.studio:
+            try:
+                self.studio.close()
+            except Exception:
+                pass
+        if hasattr(self, 'preview'):
+            self.preview.anim_timer.stop()
+            self.preview.sync_timer.stop()
+        app = QApplication.instance()
+        if app is not None and hasattr(self, 'reset_dismiss_filter'):
+            app.removeEventFilter(self.reset_dismiss_filter)
 
     def save_settings(self):
-        self.save_config()
+        if not self.save_config():
+            return
+        self._prepare_exit()
         self.accept()
         QApplication.quit()
 
     def closeEvent(self, event):
-        if hasattr(self, 'studio') and self.studio:
-            try:
-                self.studio.close()
-            except Exception:
-                pass
+        self._prepare_exit()
         QApplication.quit()
         super().closeEvent(event)
 
     def reject(self):
-        if hasattr(self, 'studio') and self.studio:
-            try:
-                self.studio.close()
-            except Exception:
-                pass
+        self._prepare_exit()
         QApplication.quit()
         super().reject()
 
@@ -4731,9 +6704,22 @@ class SettingsDialog(QDialog):
 
     def update_strict_exit(self, state=None):
         self.preview.strict_exit = self.strict_cb.isChecked()
+        self.sync_media_switch()
         self.sync_studio_clock()
 
+    def sync_media_switch(self):
+        locked = self.strict_cb.isChecked()
+        self.ignore_media_cb.blockSignals(True)
+        self.ignore_media_cb.setChecked(locked or self.media_key_preference)
+        self.ignore_media_cb.blockSignals(False)
+        self.ignore_media_cb.setEnabled(not locked)
+        self.ignore_media_cb.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips, True)
+        self.ignore_media_cb.setToolTip("Lock on exit is on. Volume and track keys cannot dismiss the screensaver." if locked
+                                       else "Volume and track keys won't close the screensaver.")
+        self.preview.ignore_media_keys = self.ignore_media_cb.isChecked()
+
     def update_ignore_media(self, state=None):
+        self.media_key_preference = self.ignore_media_cb.isChecked()
         self.preview.ignore_media_keys = self.ignore_media_cb.isChecked()
         self.sync_studio_clock()
 
@@ -4760,11 +6746,20 @@ class SettingsDialog(QDialog):
                 if not c:
                     return
                 p = self.preview
-                c.clock_style = p.clock_style
+                mode_changed = c.clock_style != p.clock_style
+                c.select_style(p.clock_style)
+                c.last_clock_style = p.last_clock_style
+                c.set_orbs(self.config, p.rotary_accent)
+                if mode_changed:
+                    self.studio.mode_capsule.set_current_mode(c.clock_style)
+                    c.last_frame_time = time.perf_counter()
+                    c._next_frame_due = c.last_frame_time
                 c.clock_scales = dict(p.clock_scales)
                 c.leading_zeros = dict(p.leading_zeros)
                 c.rotary_accent = p.rotary_accent
-                c.show_bg = p.show_bg
+                c.ambient_preference = p.ambient_preference
+                c.flip_ambient_lock = p.flip_ambient_lock
+                c.flip_ambient_mode = p.flip_ambient_mode
                 c.brightness = p.brightness
                 c.use_24hr = p.use_24hr
                 c.show_weather = p.show_weather
@@ -4788,8 +6783,10 @@ class SettingsDialog(QDialog):
                     c.custom_char_pixmap = p.custom_char_pixmap
                 elif c.character_type == "custom" and c.custom_character_image and c.custom_char_pixmap.isNull():
                     c.set_custom_character(c.custom_character_image)
-                c.anim_timer.setInterval(c.target_frame_interval)
+                if c.anim_timer.interval() != c.target_frame_interval:
+                    c.anim_timer.setInterval(c.target_frame_interval)
                 c.update()
+                self.studio.restore_apply_button()
                 self.studio.backdrop_refresh.start(80)
         except (RuntimeError, AttributeError):
             self.studio = None
@@ -4799,6 +6796,8 @@ class SettingsDialog(QDialog):
     def test_fullscreen(self):
         try:
             self.studio = FullscreenStudioMode(self)
+            if self.screen() is not None:
+                self.studio.setScreen(self.screen())
             self.preview.anim_timer.stop()
             self.preview.sync_timer.stop()
             self.hide()
@@ -4830,6 +6829,29 @@ class SettingsDialog(QDialog):
             button._bevel_key = None
             button.update()
 
+    def open_windows_screensaver_setup(self):
+        if sys.platform != "win32":
+            return
+        candidates = []
+        if getattr(sys, "frozen", False):
+            if sys.executable.lower().endswith(".scr"):
+                candidates.append(sys.executable)
+            candidates.append(os.path.join(os.path.dirname(sys.executable), "Dinoscreener.scr"))
+        else:
+            base = os.path.dirname(os.path.abspath(__file__))
+            candidates.extend([
+                os.path.join(base, "Dinoscreener.scr"),
+                os.path.join(base, "dist", "Dinoscreener.scr"),
+            ])
+        scr_path = next((p for p in candidates if p and os.path.exists(p)), None)
+        try:
+            if scr_path:
+                subprocess.Popen(["rundll32.exe", "desk.cpl,InstallScreenSaver", scr_path])
+            else:
+                subprocess.Popen(["control.exe", "desk.cpl,,@screensaver"])
+        except OSError:
+            pass
+
     def request_reset(self):
         if self.reset_state == 0:
             self.set_reset_state(1)
@@ -4840,30 +6862,55 @@ class SettingsDialog(QDialog):
     def reset_defaults(self):
         # Reset UI controls and in-memory stage preview to factory defaults.
         # CRITICAL: self.config_path on disk is NOT modified until the user explicitly clicks 'Apply'!
+        update_meta = {
+            k: self.config[k]
+            for k in ("last_update_check", "last_notified_tag", "update_etag")
+            if k in self.config
+        }
         self.config = self.get_default_config()
+        self.config.update(update_meta)
+        default_style = self.config.get("clock_style", 2)
+        if hasattr(self, "idle_delay"):
+            self.idle_delay.setCurrentIndex(0)
         self.preview.clock_scales = dict(self.config["clock_scales"])
         self.preview.leading_zeros = dict(self.config["leading_zeros"])
-        self.scale_slider.setValue(int(self.preview.clock_scales.get("0", 0.45) * 100))
+        self.scale_slider.setValue(int(self.preview.clock_scales.get(str(default_style), 0.45) * 100))
         self.bright_slider.setValue(100)
         self.use_24hr_cb.setChecked(False)
-        self.leading_zero_cb.setChecked(False)
-        self.ambient_cb.setChecked(False)
+        self.leading_zero_cb.setChecked(self.preview.leading_zeros[str(default_style)])
+        self.preview.flip_ambient_mode = True
+        self.preview.ambient_preference = False
+        self.flip_lock_cb.setChecked(True)
+        self.refresh_ambient_controls()
         self.strict_cb.setChecked(False)
         self.ignore_media_cb.setChecked(False)
         self.win_cb.setChecked(False)
         self.pixel_shift_cb.setChecked(False)
         self.hourly_chime_cb.setChecked(False)
         self.custom_chime_path = ""
+        self.preview.custom_chime_path = ""
+        self.preview.chime_preset = self.config.get("chime_preset", "acoustic_bell")
+        self.preview.chime_volume = self.config.get("chime_volume", 45)
         if hasattr(self, 'chime_vol_slider'):
             self.chime_vol_slider.setValue(45)
         self.refresh_chime_combobox()
         self.show_weather_cb.setChecked(True)
         self.show_battery_cb.setChecked(True)
         self.fahrenheit_cb.setChecked(False)
-        self.revert_font()
-        self.revert_character()
+        self.primary_font = ""
+        self.preview.primary_font = ""
+        self.preview.primary_font_family = "" if sys.platform.startswith("linux") else "Google Sans"
+        self.preview.dino_font = "Bungee"
+        self.refresh_font_combobox()
+        self.check_font_changed()
+        self.custom_character_image = ""
+        self.preview.character_type = "dino"
+        self.preview.set_custom_character("")
+        self.refresh_char_combobox()
+        self.check_char_changed()
         self.set_accent_color(get_windows_accent_color())
-        self.set_mode(0)
+        self.refresh_orb_settings()
+        self.set_mode(default_style)
 
     def on_preview_scale_scrolled(self, val):
         if hasattr(self, 'scale_slider'):
@@ -4874,20 +6921,20 @@ class SettingsDialog(QDialog):
 
     def initUI(self):
         root_layout = QVBoxLayout(self)
-        root_layout.setContentsMargins(20, 20, 20, 20)
-        root_layout.setSpacing(12)
+        root_layout.setContentsMargins(20, 16, 20, 16)
+        root_layout.setSpacing(10)
         
         # 1. TOP HEADER (App Branding with Logo on the left)
         header_row = QHBoxLayout()
         header_row.setContentsMargins(0, 0, 0, 0)
         header_row.setSpacing(10)
         
-        lbl_logo = QLabel()
+        lbl_logo = AboutLogoButton()
         lbl_logo.setFixedSize(38, 38)
-        lbl_logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl_logo.setIconSize(lbl_logo.size())
         lbl_logo.setStyleSheet("background: transparent; border: none; padding: 0px;")
         if hasattr(self, 'logo_path') and os.path.exists(self.logo_path):
-            lbl_logo.setPixmap(get_rounded_pixmap(self.logo_path, size=38, radius=9, dpr=lbl_logo.devicePixelRatioF()))
+            lbl_logo.setIcon(QIcon(get_rounded_pixmap(self.logo_path, size=38, radius=9, dpr=lbl_logo.devicePixelRatioF())))
         header_row.addWidget(lbl_logo, alignment=Qt.AlignmentFlag.AlignVCenter)
         
         brand_box = QVBoxLayout()
@@ -4901,20 +6948,33 @@ class SettingsDialog(QDialog):
         header_row.addLayout(brand_box)
         header_row.addStretch()
 
-        self.btn_update_badge = QPushButton("✨ Update Available")
-        self.btn_update_badge.setStyleSheet(f"""
-            QPushButton {{
-                background-color: {self.win_accent};
-                color: {self.contrast_text};
-                border: none;
-                border-radius: 12px;
+        self.btn_update_badge = QPushButton("Update Available")
+        self.btn_update_badge.setObjectName("updateBadgeBtn")
+        self.btn_update_badge.setCursor(Qt.CursorShape.PointingHandCursor)
+        upgrade_icon = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui-assets", "upgrade-twotone.svg")
+        if os.path.exists(upgrade_icon):
+            self.btn_update_badge.setIcon(QIcon(upgrade_icon))
+            self.btn_update_badge.setIconSize(QSize(13, 13))
+        self.btn_update_badge.setStyleSheet("""
+            QPushButton#updateBadgeBtn {
+                background-color: rgba(146, 164, 184, 0.14);
+                color: #DCE5EE;
+                border: 1px solid rgba(146, 164, 184, 0.28);
+                border-radius: 13px;
+                font-family: 'Google Sans Flex';
                 font-weight: 600;
                 font-size: 11px;
-                padding: 4px 11px;
-            }}
-            QPushButton:hover {{
-                background-color: {self.hover_accent};
-            }}
+                padding: 4px 11px 4px 9px;
+                min-height: 24px;
+            }
+            QPushButton#updateBadgeBtn:hover {
+                background-color: rgba(146, 164, 184, 0.24);
+                border-color: rgba(195, 208, 225, 0.48);
+                color: #FFFFFF;
+            }
+            QPushButton#updateBadgeBtn:pressed {
+                background-color: rgba(146, 164, 184, 0.30);
+            }
         """)
         self.btn_update_badge.setVisible(False)
         self.btn_update_badge.clicked.connect(lambda: self.open_about_dialog(auto_check=False))
@@ -4968,6 +7028,8 @@ class SettingsDialog(QDialog):
             show_battery=self.config.get("show_battery", True),
             use_fahrenheit=self.config.get("use_fahrenheit", False),
             ambient_mode=self.config.get("ambient_mode", False),
+            flip_ambient_lock=self.config.get("flip_ambient_lock", True),
+            flip_ambient_mode=self.config.get("flip_ambient_mode", True),
             preview_mode=True,
             brightness=self.config.get("brightness", 100),
             clock_style=start_style,
@@ -4980,13 +7042,21 @@ class SettingsDialog(QDialog):
             character_type=self.config.get("character_type", "dino"),
             custom_character_image=self.config.get("custom_character_image", ""),
             pixel_shift=self.config.get("pixel_shift", False),
-            hourly_chime=self.config.get("hourly_chime", False)
+            hourly_chime=self.config.get("hourly_chime", False),
+            chime_preset=self.config.get("chime_preset", "acoustic_bell"),
+            chime_volume=self.config.get("chime_volume", 45),
+            custom_chime_path=self.custom_chime_path
         )
+        last_clock_style = self.config.get("last_clock_style", 2)
+        if self.preview.clock_style == AMBIENT_ONLY and last_clock_style in range(AMBIENT_ONLY):
+            self.preview.last_clock_style = last_clock_style
+        self.preview.set_orbs(self.config, self.config.get("accent_color", self.win_accent), animate=False)
         self.preview.setFixedSize(560, 315) # Exact 16:9 widescreen ratio
         self.preview_card.setFixedSize(560, 315)
         preview_shape = QPainterPath()
         preview_shape.addRoundedRect(QRectF(0, 0, 560, 315), 12, 12)
         self.preview_card.setMask(QRegion(preview_shape.toFillPolygon().toPolygon()))
+        self.preview.ambient_toggled.connect(self.on_ambient_shortcut)
         self.preview.scale_callback = self.on_preview_scale_scrolled
         preview_layout.addWidget(self.preview)
         stage_layout.addWidget(self.preview_card)
@@ -5022,14 +7092,16 @@ class SettingsDialog(QDialog):
         self.card_mode.setObjectName("bentoCard")
         card_mode = self.card_mode
         card_mode_layout = QVBoxLayout(self.card_mode)
-        card_mode_layout.setContentsMargins(12, 12, 12, 12)
-        card_mode_layout.setSpacing(5)
+        card_mode_layout.setContentsMargins(14, 14, 14, 14)
+        card_mode_layout.setSpacing(6)
         
         self.lbl_mode_title = QLabel("Flip Clock")
         self.lbl_mode_title.setStyleSheet("font-size: 13px; font-weight: 600; color: #FFFFFF;")
         card_mode_layout.addWidget(self.lbl_mode_title)
         
-        self.pages = QStackedWidget()
+        self.pages = ModeSettingsPages()
+        self.pages.currentChanged.connect(lambda _: self.pages.fit_mode(animate=False))
+        self.pages.height_changed.connect(self.refit_orb_controls)
         
         # --- Page 0: Flip Clock ---
         page_flip = QWidget()
@@ -5041,8 +7113,10 @@ class SettingsDialog(QDialog):
         lbl_scale_title = QLabel("Clock Scale")
         lbl_scale_title.setStyleSheet("color: #E6E6E6; font-size: 11.5px; font-weight: 500;")
         init_scale = int(self.preview.clock_scales.get(str(self.preview.clock_style), 0.45) * 100)
-        self.lbl_scale_pct = QLabel(f"{init_scale}%")
-        self.lbl_scale_pct.setStyleSheet(f"color: {self.win_accent}; font-size: 12px; font-weight: 600;")
+        self.scale_slider = StudioSlider(Qt.Orientation.Horizontal)
+        self.scale_slider.setRange(15, 95)
+        self.scale_slider.setValue(init_scale)
+        self.lbl_scale_pct = PercentageField(self.scale_slider, "Clock scale")
         scale_header.addWidget(lbl_scale_title)
         scale_header.addStretch()
         scale_header.addWidget(self.lbl_scale_pct)
@@ -5093,9 +7167,6 @@ class SettingsDialog(QDialog):
         self.btn_scale_minus.clicked.connect(lambda: self.step_scale(-5))
         scale_box.addWidget(self.btn_scale_minus)
         
-        self.scale_slider = StudioSlider(Qt.Orientation.Horizontal)
-        self.scale_slider.setRange(15, 95)
-        self.scale_slider.setValue(init_scale)
         self.scale_slider.valueChanged.connect(self.update_scale)
         self.scale_slider.setToolTip("Scroll mouse on preview or press + / − anytime to adjust scale")
         scale_box.addWidget(self.scale_slider, stretch=1)
@@ -5113,8 +7184,9 @@ class SettingsDialog(QDialog):
         chime_policy.setRetainSizeWhenHidden(True)
         self.chime_group.setSizePolicy(chime_policy)
         chime_layout = QVBoxLayout(self.chime_group)
-        chime_layout.setContentsMargins(0, 8, 0, 0)
+        chime_layout.setContentsMargins(0, 2, 0, 0)
         chime_layout.setSpacing(4)
+        chime_layout.addWidget(ZigzagDivider(straight=True))
         chime_row = QHBoxLayout()
         chime_row.setContentsMargins(0, 4, 0, 0)
         chime_row.setSpacing(6)
@@ -5149,14 +7221,15 @@ class SettingsDialog(QDialog):
         chime_layout.addLayout(chime_row)
 
         sound_box = QHBoxLayout()
-        sound_box.setSpacing(5)
-        self.sound_caption = lbl_sound = QLabel("Sound:")
-        lbl_sound.setFixedWidth(38)
+        sound_box.setSpacing(4)
+        self.sound_caption = lbl_sound = QLabel("Sound")
+        lbl_sound.setFixedWidth(34)
         lbl_sound.setStyleSheet("color: #E6E6E6; font-size: 11px; font-weight: 500;")
         sound_box.addWidget(lbl_sound)
 
         self.chime_sound_cb = QComboBox()
-        self.chime_sound_cb.setMinimumContentsLength(12)
+        self.chime_sound_cb.setObjectName("chimeSoundCombo")
+        self.chime_sound_cb.setMinimumContentsLength(10)
         self.chime_sound_cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.chime_sound_cb.setToolTip("Select chime tone or drop custom audio file")
         self.refresh_chime_combobox()
@@ -5172,9 +7245,9 @@ class SettingsDialog(QDialog):
         chime_layout.addLayout(sound_box)
 
         vol_box = QHBoxLayout()
-        vol_box.setSpacing(6)
-        self.vol_caption = lbl_vol = QLabel("Vol:")
-        lbl_vol.setFixedWidth(38)
+        vol_box.setSpacing(4)
+        self.vol_caption = lbl_vol = QLabel("Volume")
+        lbl_vol.setFixedWidth(42)
         lbl_vol.setStyleSheet("color: #E6E6E6; font-size: 11px; font-weight: 500;")
         vol_box.addWidget(lbl_vol)
 
@@ -5186,33 +7259,44 @@ class SettingsDialog(QDialog):
         self.chime_vol_slider.valueChanged.connect(self.on_chime_volume_changed)
         vol_box.addWidget(self.chime_vol_slider, stretch=1)
 
-        self.lbl_chime_vol = QLabel(f"{init_vol}%")
-        self.lbl_chime_vol.setStyleSheet(f"color: {self.win_accent}; font-size: 11px; font-weight: 600; min-width: 28px;")
+        self.lbl_chime_vol = PercentageField(self.chime_vol_slider, "Chime volume")
         vol_box.addWidget(self.lbl_chime_vol)
         chime_layout.addLayout(vol_box)
 
         lbl_chime_tip = QLabel("Drop any audio file to use your own chime")
         lbl_chime_tip.setStyleSheet("color: #858585; font-size: 9.5px;")
-        chime_layout.addWidget(lbl_chime_tip)
         lbl_chime_tip.setWordWrap(True)
 
+        self.flip_lock_cb = VectorCheckBox("Ambient Mode Lock")
+        self.flip_lock_cb.setChecked(self.preview.flip_ambient_lock)
+        self.flip_lock_cb.setToolTip("Give Flip Clock its own ambient setting. Press Space to change it.")
+        self.flip_lock_cb.toggled.connect(self.on_flip_ambient_lock_changed)
+        flip_layout.addWidget(ZigzagDivider(vertical_padding=4))
+        flip_layout.addWidget(self.flip_lock_cb)
         flip_layout.addStretch()
         self.pages.addWidget(page_flip)
         
         # --- Page 1: Rotary Clock ---
         page_rotary = QWidget()
         rot_layout = QVBoxLayout(page_rotary)
-        rot_layout.setContentsMargins(0, 2, 0, 0)
-        rot_layout.setSpacing(5)
+        rot_layout.setContentsMargins(0, 3, 0, 0)
+        rot_layout.setSpacing(6)
         
         accent_box = QHBoxLayout()
         accent_box.setSpacing(5)
-        lbl_dial = QLabel("Accent:")
+        lbl_dial = QLabel("Accent")
         lbl_dial.setStyleSheet("color: #E6E6E6; font-size: 11.5px; font-weight: 500;")
         accent_box.addWidget(lbl_dial)
         
         self.swatch_buttons = []
-        raw_presets = [get_windows_accent_color(), "#0078D4", "#60CDFF", "#10B981", "#F59E0B"]
+        raw_presets = [
+            get_windows_accent_color(),
+            get_system_windows_accent_color(),
+            "#60CDFF",
+            "#10B981",
+            "#F59E0B",
+            "#0078D4",
+        ]
         seen = set()
         preset_colors = []
         for c in raw_presets:
@@ -5232,7 +7316,7 @@ class SettingsDialog(QDialog):
             accent_box.addWidget(s_btn)
             self.swatch_buttons.append((c, s_btn))
             
-        btn_custom = QPushButton("Custom...")
+        self.btn_custom_accent = btn_custom = QPushButton("Custom...")
         btn_custom.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_custom.setStyleSheet("""
             QPushButton {
@@ -5253,16 +7337,18 @@ class SettingsDialog(QDialog):
         accent_box.addWidget(btn_custom)
         accent_box.addStretch()
         rot_layout.addLayout(accent_box)
-        
-        self.show_weather_cb = VectorCheckBox("Show Weather")
-        self.show_weather_cb.setChecked(self.config.get("show_weather", self.config.get("show_info", True)))
-        self.show_weather_cb.stateChanged.connect(self.update_rotary_telemetry)
-        rot_layout.addWidget(self.show_weather_cb)
-        
+
+        rot_layout.addWidget(ZigzagDivider(vertical_padding=1))
+
         self.show_battery_cb = VectorCheckBox("Show Battery")
         self.show_battery_cb.setChecked(self.config.get("show_battery", self.config.get("show_info", True)))
         self.show_battery_cb.stateChanged.connect(self.update_rotary_telemetry)
         rot_layout.addWidget(self.show_battery_cb)
+
+        self.show_weather_cb = VectorCheckBox("Show Weather")
+        self.show_weather_cb.setChecked(self.config.get("show_weather", self.config.get("show_info", True)))
+        self.show_weather_cb.stateChanged.connect(self.update_rotary_telemetry)
+        rot_layout.addWidget(self.show_weather_cb)
         
         self.fahrenheit_cb = VectorCheckBox("Fahrenheit Format (°F)")
         self.fahrenheit_cb.setChecked(self.config.get("use_fahrenheit", self.config.get("live_weather", False)))
@@ -5272,14 +7358,32 @@ class SettingsDialog(QDialog):
         self.temperature_row = QWidget()
         temperature_layout = QHBoxLayout(self.temperature_row)
         temperature_layout.setContentsMargins(0, 0, 0, 0)
-        temperature_layout.addWidget(QLabel("Temperature unit"))
-        self.temperature_unit = QComboBox()
-        self.temperature_unit.addItems(["°C", "°F"])
-        self.temperature_unit.setCurrentIndex(1 if self.fahrenheit_cb.isChecked() else 0)
-        self.temperature_unit.currentIndexChanged.connect(lambda index: self.fahrenheit_cb.setChecked(index == 1))
-        self.fahrenheit_cb.toggled.connect(lambda checked: self.temperature_unit.setCurrentIndex(int(checked)))
-        temperature_layout.addWidget(self.temperature_unit)
-        rot_layout.insertWidget(rot_layout.indexOf(self.show_weather_cb)+1, self.temperature_row)
+        temperature_layout.setSpacing(8)
+        temperature_label = QLabel("Temperature unit")
+        temperature_label.setObjectName("temperatureUnitLabel")
+        temperature_label.setStyleSheet("""
+            QLabel#temperatureUnitLabel { background: transparent; color: #E6E6E6; font: 11px 'Google Sans Flex'; }
+            QLabel#temperatureUnitLabel:disabled { color: #858585; }
+        """)
+        temperature_layout.addWidget(temperature_label)
+        temperature_layout.addStretch()
+        self.temperature_capsule, self.temperature_buttons = self.make_orb_speed_control(
+            "Temperature unit", (False, True), {False: "°C", True: "°F"}
+        )
+        self.temperature_capsule.setFixedWidth(88)
+        self.temperature_buttons[self.fahrenheit_cb.isChecked()].setChecked(True)
+        self.temperature_capsule.sync_highlight(animate=False)
+        self.temperature_capsule.group.buttonClicked.connect(
+            lambda button: self.fahrenheit_cb.setChecked(bool(button.property("speedKey")))
+        )
+        def _sync_temp_pill(checked):
+            target_btn = self.temperature_buttons[bool(checked)]
+            if not target_btn.isChecked():
+                target_btn.setChecked(True)
+            self.temperature_capsule.sync_highlight(animate=self.temperature_capsule.isVisible())
+        self.fahrenheit_cb.toggled.connect(_sync_temp_pill)
+        temperature_layout.addWidget(self.temperature_capsule)
+        rot_layout.addWidget(self.temperature_row)
         self.temperature_row.setEnabled(self.show_weather_cb.isChecked())
         self.show_weather_cb.toggled.connect(self.temperature_row.setEnabled)
         rot_layout.addStretch()
@@ -5310,7 +7414,7 @@ class SettingsDialog(QDialog):
         # 1. Unified Font Dropdown (Curated list + Import Font option)
         font_box = QHBoxLayout()
         font_box.setSpacing(6)
-        lbl_dino_font = QLabel("Font:")
+        lbl_dino_font = QLabel("Font")
         lbl_dino_font.setFixedWidth(40)
         lbl_dino_font.setStyleSheet("color: #E6E6E6; font-size: 11px; font-weight: 500;")
         font_box.addWidget(lbl_dino_font)
@@ -5333,7 +7437,7 @@ class SettingsDialog(QDialog):
         # 2. Unified Sprite Dropdown (Dino default + Custom sprite + Import option)
         char_box = QHBoxLayout()
         char_box.setSpacing(6)
-        lbl_sprite = QLabel("Sprite:")
+        lbl_sprite = QLabel("Sprite")
         lbl_sprite.setFixedWidth(40)
         lbl_sprite.setStyleSheet("color: #E6E6E6; font-size: 11px; font-weight: 500;")
         char_box.addWidget(lbl_sprite)
@@ -5353,14 +7457,78 @@ class SettingsDialog(QDialog):
         char_box.addWidget(self.undo_char_btn)
         dino_layout.addLayout(char_box)
         
-        lbl_dino_tip = QLabel("Drop font or sprite image to customize")
-        lbl_dino_tip.setWordWrap(True)
-        lbl_dino_tip.setStyleSheet("color: #858585; font-size: 10px;")
-        dino_layout.addWidget(lbl_dino_tip)
-        dino_layout.addStretch()
         self.pages.addWidget(page_dino)
-        
+
+        page_ambient = QWidget()
+        ambient_layout = QVBoxLayout(page_ambient)
+        ambient_layout.setContentsMargins(0, 4, 0, 0)
+        ambient_layout.setSpacing(8)
+        colors_label = QLabel("Orbs Palette")
+        self.orb_palette_picker = QComboBox()
+        self.orb_palette_picker.setIconSize(QSize(32, 12))
+        self.orb_palette_picker.addItems(["Deep Blue", "Match Theme", "Aurora Mint", "Warm Ember", "Rainbow", "Custom"])
+        self.orb_palette_picker.setAccessibleName("Orbs Palette")
+        colors_label.setBuddy(self.orb_palette_picker)
+        palette_row = QHBoxLayout()
+        palette_row.addWidget(self.orb_palette_picker, 1)
+        self.custom_orb_button = QPushButton("Custom…")
+        self.custom_orb_button.clicked.connect(self.pick_orb_color)
+        palette_row.addWidget(self.custom_orb_button)
+        speed_label = QLabel("Orb speed")
+        self.orb_speed_capsule, self.orb_speed_buttons = self.make_orb_speed_control(
+            "Orb speed", ORB_SPEEDS
+        )
+        speed_capsule = self.orb_speed_capsule
+        self.orb_speed_group = speed_capsule.group
+
+        self.orb_change_capsule, self.orb_change_buttons = self.make_orb_speed_control(
+            "Color Shift", RAINBOW_PERIODS, RAINBOW_SPEED_LABELS
+        )
+        self.orb_change_reveal = OrbChangeReveal(9)
+        self.orb_change_row = self.orb_change_reveal.row
+        self.orb_change_row.setEnabled(False)
+        self.orb_change_reveal.height_changed.connect(self.refit_orb_controls)
+        change_layout = QHBoxLayout(self.orb_change_row)
+        change_layout.setContentsMargins(0, 0, 0, 0)
+        change_layout.setSpacing(10)
+        change_label = QLabel("Color Shift")
+        change_label.setBuddy(self.orb_change_buttons["Slow"])
+        change_layout.addWidget(change_label)
+        change_layout.addWidget(self.orb_change_capsule, 1)
+        speed_label.setBuddy(self.orb_speed_buttons["Slow"])
+        ambient_layout.addWidget(colors_label)
+        ambient_layout.addLayout(palette_row)
+        self.orb_motion_preview = OrbMotionPreview(self.preview)
+        hint = QLabel("Orb colors also apply to clock glow.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #858585; font-size: 9.5px;")
+        ambient_layout.addWidget(hint)
+        ambient_layout.addWidget(ZigzagDivider(vertical_padding=1))
+        speed_header = QHBoxLayout()
+        speed_header.setContentsMargins(0, 0, 0, 0)
+        speed_header.setSpacing(8)
+        speed_header.addWidget(speed_label)
+        speed_header.addStretch()
+        speed_header.addWidget(self.orb_motion_preview, alignment=Qt.AlignmentFlag.AlignVCenter)
+        ambient_layout.addLayout(speed_header)
+        speed_controls = QVBoxLayout()
+        speed_controls.setSpacing(0)
+        speed_controls.addWidget(speed_capsule)
+        speed_controls.addWidget(self.orb_change_reveal)
+        ambient_layout.addLayout(speed_controls)
+        self.refresh_orb_settings()
+        self.orb_palette_picker.currentTextChanged.connect(self.change_orb_settings)
+        self.orb_speed_group.buttonClicked.connect(self.change_orb_settings)
+        self.orb_change_capsule.group.buttonClicked.connect(self.change_orb_settings)
+        self.pages.addWidget(page_ambient)
         card_mode_layout.addWidget(self.pages)
+        card_mode_layout.addStretch(0)
+        self.dino_tip = QLabel("Drop font or sprite image to customize")
+        self.dino_tip.setWordWrap(True)
+        self.dino_tip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.dino_tip.setStyleSheet("color: #858585; font-size: 10px;")
+        card_mode_layout.addStretch()
+        card_mode_layout.addWidget(self.dino_tip)
         cards_row.addWidget(card_mode, stretch=1)
         
         # === CARD 2: Display & Atmosphere ===
@@ -5368,8 +7536,8 @@ class SettingsDialog(QDialog):
         self.card_disp.setObjectName("bentoCard")
         card_disp = self.card_disp
         card_disp_layout = QVBoxLayout(self.card_disp)
-        card_disp_layout.setContentsMargins(12, 12, 12, 12)
-        card_disp_layout.setSpacing(5)
+        card_disp_layout.setContentsMargins(14, 14, 14, 14)
+        card_disp_layout.setSpacing(6)
         
         lbl_disp_title = QLabel("Appearance")
         lbl_disp_title.setStyleSheet("font-size: 13px; font-weight: 600; color: #FFFFFF;")
@@ -5379,8 +7547,10 @@ class SettingsDialog(QDialog):
         bright_header = QHBoxLayout()
         lbl_bright_title = QLabel("Brightness")
         lbl_bright_title.setStyleSheet("color: #E6E6E6; font-size: 11.5px; font-weight: 500;")
-        self.bright_val_label = QLabel(f"{self.config.get('brightness', 100)}%")
-        self.bright_val_label.setStyleSheet(f"color: {self.win_accent}; font-size: 12px; font-weight: 600;")
+        self.bright_slider = StudioSlider(Qt.Orientation.Horizontal)
+        self.bright_slider.setRange(10, 100)
+        self.bright_slider.setValue(self.config.get("brightness", 100))
+        self.bright_val_label = PercentageField(self.bright_slider, "Brightness")
         bright_header.addWidget(lbl_bright_title)
         bright_header.addStretch()
         bright_header.addWidget(self.bright_val_label)
@@ -5393,9 +7563,6 @@ class SettingsDialog(QDialog):
         lbl_sun2 = QLabel("☀")
         lbl_sun2.setStyleSheet("color: #A8A8A8; font-size: 15px;")
         
-        self.bright_slider = StudioSlider(Qt.Orientation.Horizontal)
-        self.bright_slider.setRange(10, 100)
-        self.bright_slider.setValue(self.config.get("brightness", 100))
         self.bright_slider.valueChanged.connect(self.update_brightness)
         bright_box.addWidget(lbl_sun1)
         bright_box.addWidget(self.bright_slider, stretch=1)
@@ -5408,22 +7575,76 @@ class SettingsDialog(QDialog):
         self.ambient_cb.setToolTip("Soft ambient glow behind clock (press Spacebar anytime)")
         self.ambient_cb.stateChanged.connect(self.on_ambient_cb_changed)
         card_disp_layout.addWidget(self.ambient_cb)
+        self.ambient_status = QLabel("Orbs are always on in this mode.")
+        self.ambient_status.setWordWrap(True)
+        self.ambient_status.setStyleSheet("color: #858585; font-size: 9.5px;")
+        self.ambient_status_reveal = OrbChangeReveal(1)
+        status_lay = QVBoxLayout(self.ambient_status_reveal.row)
+        status_lay.setContentsMargins(0, 0, 0, 0)
+        status_lay.setSpacing(0)
+        status_lay.addWidget(self.ambient_status)
+        self.ambient_status_reveal.height_changed.connect(self.fit_studio_appearance)
+        caption_opacity = QGraphicsOpacityEffect(self.ambient_status)
+        caption_opacity.setOpacity(0)
+        self.ambient_status.setGraphicsEffect(caption_opacity)
+        self.ambient_status_fade = QPropertyAnimation(caption_opacity, b"opacity", self)
+        self.ambient_status_fade.setDuration(180)
+        self.ambient_status_fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self.ambient_status_requested = False
 
         self.pixel_shift_cb = VectorCheckBox("Burn-in protection")
         self.pixel_shift_cb.setChecked(self.config.get("pixel_shift", False))
-        self.pixel_shift_cb.setToolTip("Subtle orbital shift so OLED screens don't get burn-in")
+        self.pixel_shift_cb.setToolTip("Gently moves the clock to spread pixel use over time.")
         self.pixel_shift_cb.stateChanged.connect(self.update_pixel_shift)
-        card_disp_layout.addWidget(self.pixel_shift_cb)
+        shift_wrap = QVBoxLayout()
+        shift_wrap.setContentsMargins(0, 0, 0, 0)
+        shift_wrap.setSpacing(0)
+        shift_wrap.addWidget(self.pixel_shift_cb)
+        shift_wrap.addWidget(self.ambient_status_reveal)
+        card_disp_layout.addLayout(shift_wrap)
 
         self.use_24hr_cb = VectorCheckBox("24-Hour Format")
         self.use_24hr_cb.setChecked(self.config.get("use_24hr", False))
         self.use_24hr_cb.stateChanged.connect(self.update_24hr)
         card_mode_layout.insertWidget(1, self.use_24hr_cb)
         
-        self.leading_zero_cb = VectorCheckBox("Leading Zeros")
+        self.leading_zero_cb = VectorCheckBox("Leading Zero")
         self.leading_zero_cb.setChecked(self.preview.leading_zeros.get(str(start_style), False))
         self.leading_zero_cb.stateChanged.connect(self.update_leading_zero)
         card_mode_layout.insertWidget(2, self.leading_zero_cb)
+        mode_hint = QFrame()
+        mode_hint.setObjectName("modeKeyHint")
+        mode_hint.setStyleSheet("QFrame#modeKeyHint {background: rgba(0,0,0,0.20); border: 1px solid rgba(255,255,255,0.09); border-radius: 8px;}")
+        shortcuts = QGridLayout(mode_hint)
+        shortcuts.setContentsMargins(12, 8, 12, 8)
+        shortcuts.setHorizontalSpacing(10)
+        shortcuts.setVerticalSpacing(5)
+        caption = QLabel("Works while Active!")
+        caption.setStyleSheet("color: #A8BACD; font-weight: 600;")
+        shortcuts.addWidget(caption, 0, 0, 1, 2)
+        arrows = QHBoxLayout()
+        arrows.setSpacing(4)
+        arrows.addWidget(ModeArrowKey(True))
+        arrows.addWidget(ModeArrowKey(False))
+        shortcuts.addLayout(arrows, 1, 0)
+        shortcuts.addWidget(QLabel("Switch modes"), 1, 1)
+        space = shortcut_keycap("Space")
+        space.setFixedWidth(2 * arrows.itemAt(0).widget().width() + arrows.spacing())
+        shortcuts.addWidget(space, 2, 0)
+        ambient_hint = QHBoxLayout()
+        ambient_hint.setSpacing(4)
+        self.space_hint = QLabel("Toggles Ambient Mode")
+        ambient_hint.addWidget(self.space_hint)
+        self.flip_hint_icon = QLabel()
+        self.flip_hint_icon.setFixedSize(15, 15)
+        self.shortcut_badges = tuple(QIcon(str(Path(__file__).parent / "ui-assets" / f"badge-{name}.svg"))
+                                     for name in ("flip", "rotary", "dino"))
+        ambient_hint.addWidget(self.flip_hint_icon)
+        ambient_hint.addStretch()
+        shortcuts.addLayout(ambient_hint, 2, 1)
+        shortcuts.setColumnStretch(1, 1)
+        card_disp_layout.addSpacing(1)
+        card_disp_layout.addWidget(mode_hint)
         card_disp_layout.addStretch()
         cards_row.addWidget(card_disp, stretch=1)
         
@@ -5432,12 +7653,35 @@ class SettingsDialog(QDialog):
         self.card_sys.setObjectName("bentoCard")
         card_sys = self.card_sys
         card_sys_layout = QVBoxLayout(self.card_sys)
-        card_sys_layout.setContentsMargins(12, 12, 12, 12)
-        card_sys_layout.setSpacing(5)
+        card_sys_layout.setContentsMargins(14, 14, 14, 14)
+        card_sys_layout.setSpacing(6)
         
         lbl_sys_title = QLabel("Behavior")
         lbl_sys_title.setStyleSheet("font-size: 13px; font-weight: 600; color: #FFFFFF;")
         card_sys_layout.addWidget(lbl_sys_title)
+
+        if sys.platform.startswith("linux"):
+            idle_row = QHBoxLayout()
+            idle_label = QLabel("Start after inactivity")
+            self.idle_delay = QComboBox()
+            self.idle_delay.setAccessibleName(idle_label.text())
+            idle_label.setBuddy(self.idle_delay)
+            for minutes in linux_idle.DELAYS:
+                self.idle_delay.addItem(f"{minutes} min" if minutes else "Off", minutes)
+            selected = linux_idle.configured_minutes()
+            self.idle_delay.setCurrentIndex(self.idle_delay.findData(selected))
+            self.idle_delay.setToolTip("Choose a delay shorter than Plasma’s screen lock and screen-off timers.")
+            idle_row.addWidget(idle_label)
+            idle_row.addStretch()
+            idle_row.addWidget(self.idle_delay)
+            card_sys_layout.addLayout(idle_row)
+            reason = linux_idle.backend_problem()
+            self.idle_status = QLabel(reason)
+            self.idle_status.setTextFormat(Qt.TextFormat.PlainText)
+            self.idle_status.setWordWrap(True)
+            self.idle_status.setVisible(bool(reason))
+            self.idle_delay.setEnabled(not reason or bool(selected))
+            card_sys_layout.addWidget(self.idle_status)
         
         self.strict_cb = LockExitSwitch("Lock on exit (Ctrl+Z)")
         self.strict_cb.setToolTip("Require Ctrl+Z to exit the screensaver")
@@ -5447,8 +7691,8 @@ class SettingsDialog(QDialog):
         card_sys_layout.addWidget(self.strict_cb)
         
         self.ignore_media_cb = VectorCheckBox("Ignore Media Keys")
-        self.ignore_media_cb.setChecked(self.config.get("ignore_media_keys", False))
-        self.ignore_media_cb.setToolTip("Volume and track keys won't close screensaver")
+        self.media_key_preference = self.config.get("ignore_media_keys", False)
+        self.sync_media_switch()
         self.ignore_media_cb.stateChanged.connect(self.update_ignore_media)
         card_sys_layout.addWidget(self.ignore_media_cb)
         
@@ -5461,6 +7705,7 @@ class SettingsDialog(QDialog):
         self.chime_group.show()
         self.refresh_chime_enabled()
         card_sys_layout.addStretch()
+        card_sys_layout.addWidget(lbl_chime_tip)
         cards_row.addWidget(card_sys, stretch=1)
         
         root_layout.addLayout(cards_row)
@@ -5494,6 +7739,39 @@ class SettingsDialog(QDialog):
         """)
         self.btn_fullscreen.clicked.connect(self.test_fullscreen)
         footer_row.addWidget(self.btn_fullscreen)
+
+        if sys.platform == "win32" and not sys.executable.lower().endswith(".scr"):
+            footer_row.addSpacing(8)
+            self.btn_set_screensaver = QPushButton("Set Screensaver")
+            self.btn_set_screensaver.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.btn_set_screensaver.setAccessibleName("Set as Windows Screensaver")
+            self.btn_set_screensaver.setToolTip("Open Windows Screen Saver settings to activate Dinoscreener")
+            ss_icon_base = sys._MEIPASS if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+            ss_icon_path = os.path.join(ss_icon_base, "ui-assets", "screensaver-twotone.svg")
+            if os.path.exists(ss_icon_path):
+                self.btn_set_screensaver.setIcon(QIcon(ss_icon_path))
+                self.btn_set_screensaver.setIconSize(QSize(19, 19))
+            self.btn_set_screensaver.setFixedHeight(34)
+            self.btn_set_screensaver.setMinimumWidth(148)
+            self.btn_set_screensaver.setStyleSheet("""
+                QPushButton {
+                    background: rgba(255, 255, 255, 0.05);
+                    border: 1px solid rgba(255, 255, 255, 0.12);
+                    border-radius: 8px;
+                    padding: 0px 14px;
+                    outline: none;
+                }
+                QPushButton:hover {
+                    background: rgba(255, 255, 255, 0.12);
+                    border-color: rgba(255, 255, 255, 0.28);
+                }
+                QPushButton:pressed {
+                    background: rgba(255, 255, 255, 0.04);
+                }
+            """)
+            self.btn_set_screensaver.clicked.connect(self.open_windows_screensaver_setup)
+            footer_row.addWidget(self.btn_set_screensaver)
+
         footer_row.addStretch()
         
         btn_reset = QPushButton("Reset Defaults")
@@ -5540,12 +7818,45 @@ class SettingsDialog(QDialog):
         footer_row.addWidget(btn_apply)
         root_layout.addLayout(footer_row)
         
-        self.set_mode(start_style)
+        self.set_mode(self.preview.clock_style)
+
+    def _fade_option(self, widget, visible, start_alpha=0.0):
+        if not self.isVisible():
+            widget._opt_fade_target = visible
+            widget.setVisible(visible)
+            return
+        was_target = getattr(widget, "_opt_fade_target", not widget.isHidden())
+        if was_target == visible and (not widget.isHidden()) == visible:
+            return
+        eff = getattr(widget, "_opt_fade_eff", None)
+        if eff is None:
+            eff = QGraphicsOpacityEffect(widget)
+            widget.setGraphicsEffect(eff)
+            widget._opt_fade_eff = eff
+            anim = QVariantAnimation(widget)
+            anim.setDuration(160)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.valueChanged.connect(lambda v, e=eff: e.setOpacity(float(v)))
+            widget._opt_fade_anim = anim
+        widget._opt_fade_target = visible
+        widget._opt_fade_anim.stop()
+        if visible:
+            eff.setOpacity(start_alpha)
+            widget.setVisible(True)
+            widget._opt_fade_anim.setStartValue(start_alpha)
+            widget._opt_fade_anim.setEndValue(1.0)
+            widget._opt_fade_anim.start()
+        else:
+            widget.setVisible(False)
+            eff.setOpacity(1.0)
 
     def set_mode(self, idx):
-        self.preview.clock_style = idx
-        self.preview.anim_timer.setInterval(self.preview.target_frame_interval)
-        self.preview.update()
+        prev_idx = self.pages.currentIndex()
+        self.preview.select_style(idx)
+        self.refresh_ambient_controls()
+        if self.preview.anim_timer.isActive():
+            self.preview.anim_timer.setInterval(self.preview.target_frame_interval)
+            self.preview.update()
         if hasattr(self, 'stage_frame'):
             self.stage_frame.set_stage_theme(idx, self.config.get("accent_color", self.win_accent))
         if hasattr(self, 'mode_capsule'):
@@ -5556,42 +7867,191 @@ class SettingsDialog(QDialog):
                 btn.setChecked(i == idx)
                 btn.blockSignals(False)
         self.pages.setCurrentIndex(idx)
-        self.scale_controls.setVisible(idx != 1)
+        if prev_idx != idx and self.isVisible():
+            page_w = self.pages.currentWidget()
+            eff = getattr(page_w, "_page_fade_eff", None)
+            if eff is None:
+                eff = QGraphicsOpacityEffect(page_w)
+                page_w.setGraphicsEffect(eff)
+                page_w._page_fade_eff = eff
+                anim = QVariantAnimation(page_w)
+                anim.setDuration(160)
+                anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+                anim.setStartValue(0.35)
+                anim.setEndValue(1.0)
+                anim.valueChanged.connect(lambda v, e=eff: e.setOpacity(float(v)))
+                page_w._page_fade_anim = anim
+            eff.setOpacity(0.35)
+            page_w._page_fade_anim.stop()
+            page_w._page_fade_anim.start()
+        self._fade_option(self.dino_tip, idx == 2)
+        mode_layout = self.card_mode.layout()
+        page_index = mode_layout.indexOf(self.pages)
+        mode_layout.setStretch(page_index + 1, 1)
+        self._fade_option(self.scale_controls, idx in (0, 2))
+        self._fade_option(self.leading_zero_cb, idx != AMBIENT_ONLY)
+        self._fade_option(self.use_24hr_cb, idx != AMBIENT_ONLY)
+        self.pages.fit_mode(animate=False)
+        self.refit_orb_controls()
         self.on_preview_scale_scrolled(round(self.preview.clock_scales.get(str(idx), 0.45)*100))
-        titles = ["Flip Clock", "Rotary Clock", "Dino Runner"]
-        if idx < len(titles):
-            self.lbl_mode_title.setText(titles[idx])
+        self.lbl_mode_title.setText(MODE_NAMES[idx])
         self.update_swatch_highlights()
         if hasattr(self, 'leading_zero_cb'):
-            self.leading_zero_cb.blockSignals(True)
-            self.leading_zero_cb.setChecked(self.preview.leading_zeros.get(str(idx), False))
-            self.leading_zero_cb.blockSignals(False)
+            checked = self.preview.leading_zeros.get(str(idx), False)
+            if self.leading_zero_cb.isChecked() != checked:
+                blocked = self.leading_zero_cb.blockSignals(True)
+                self.leading_zero_cb.setChecked(checked)
+                self.leading_zero_cb.blockSignals(blocked)
+                self.leading_zero_cb.animate_thumb(checked)
         self.sync_studio_clock()
-        if hasattr(self, 'studio') and self.studio:
-            try:
-                if self.studio.isVisible():
-                    if hasattr(self.studio, 'mode_capsule') and self.studio.mode_capsule:
-                        self.studio.mode_capsule.set_current_mode(idx)
-                    if hasattr(self.studio, 'clock') and self.studio.clock:
-                        self.studio.clock.clock_style = idx
-                        self.studio.clock.update()
-            except (RuntimeError, AttributeError):
-                self.studio = None
-            except Exception:
-                pass
-        self.update()
+        if self.isVisible():
+            self.update()
+
+    def make_orb_speed_control(self, name, options, labels=None):
+        speed_capsule = OrbSpeedCapsule()
+        speed_capsule.setObjectName("orbSpeedCapsule")
+        speed_capsule.setStyleSheet("""
+            QPushButton#orbSpeedSegment {
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 12px;
+                color: #A8A8A8;
+                font: 500 11px 'Google Sans Flex';
+            }
+            QPushButton#orbSpeedSegment:hover:!checked:enabled {
+                background: rgba(255,255,255,0.08);
+                color: #FFFFFF;
+            }
+            QPushButton#orbSpeedSegment:checked {
+                color: #92A4B8;
+                font-weight: 600;
+            }
+            QPushButton#orbSpeedSegment:disabled {
+                color: #777777;
+            }
+            QPushButton#orbSpeedSegment:checked:disabled {
+                color: #858585;
+                font-weight: 600;
+            }
+            QPushButton#orbSpeedSegment:focus {
+                border-color: #92A4B8;
+            }
+        """)
+        speed_row = QHBoxLayout(speed_capsule)
+        speed_row.setContentsMargins(3, 3, 3, 3)
+        speed_row.setSpacing(2)
+        buttons = {}
+        for key in options:
+            label = key if labels is None else labels[key]
+            button = QPushButton(label)
+            button.setProperty("speedKey", key)
+            button.setObjectName("orbSpeedSegment")
+            button.setAccessibleName(f"{name}: {label}")
+            button.setCheckable(True)
+            button.setFixedHeight(24)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            speed_row.addWidget(button, 1)
+            speed_capsule.group.addButton(button)
+            buttons[key] = button
+        return speed_capsule, buttons
+
+    def refresh_orb_settings(self):
+        picker = self.orb_palette_picker
+        blocked = picker.blockSignals(True)
+        index = picker.findText(self.config.get("orb_palette", "Deep Blue"))
+        picker.setCurrentIndex(max(0, index))
+        picker.blockSignals(blocked)
+        speed = self.config.get("orb_speed", "Gentle")
+        self.orb_speed_buttons.get(speed, self.orb_speed_buttons["Gentle"]).setChecked(True)
+        self.orb_speed_capsule.sync_highlight()
+        color_speed = self.config.get("orb_change_speed", "Gentle")
+        self.orb_change_buttons.get(color_speed, self.orb_change_buttons["Gentle"]).setChecked(True)
+        self.orb_change_capsule.sync_highlight()
+        self.preview.set_orbs(self.config, self.config.get("accent_color", self.win_accent))
+        self.refresh_orb_swatches()
+
+    def change_orb_settings(self):
+        self.config["orb_palette"] = self.orb_palette_picker.currentText()
+        self.config["orb_speed"] = self.orb_speed_group.checkedButton().property("speedKey")
+        self.config["orb_change_speed"] = self.orb_change_capsule.group.checkedButton().property("speedKey")
+        self.preview.set_orbs(self.config, self.config.get("accent_color", self.win_accent))
+        self.refresh_orb_swatches()
+        self.preview.update()
+        self.sync_studio_clock()
+
+    def refit_orb_controls(self):
+        studio = getattr(self, "studio", None)
+        studio_visible = studio is not None and studio.isVisible()
+        target_owner = studio if studio_visible else self.card_mode
+        target_owner.setUpdatesEnabled(False)
+        try:
+            ambient_page = self.orb_change_reveal.parentWidget()
+            if ambient_page is not None and ambient_page.layout() is not None:
+                ambient_page.layout().activate()
+            self.pages.fit_mode()
+            if studio_visible:
+                drawer = studio.left_drawer
+                previous_rect = drawer.geometry()
+                drawer.fit_content()
+                if studio.left_open and drawer.height() != previous_rect.height():
+                    studio.anim_left.stop()
+                    drawer.move(drawer.x(), (studio.height() - drawer.height()) // 2)
+                studio.update(previous_rect.united(drawer.geometry()).adjusted(-2, -2, 2, 2))
+        finally:
+            target_owner.setUpdatesEnabled(True)
+            if not studio_visible:
+                self.card_mode.update()
+
+    def refresh_orb_swatches(self):
+        if self.orb_change_reveal.set_expanded(self.preview.rainbow_active):
+            self.refit_orb_controls()
+        self.orb_motion_preview.speed = self.preview.orb_speed
+        self.orb_motion_preview.update()
+        picker = self.orb_palette_picker
+        custom = self.config.get("orb_custom", "#7467dd")
+        accent = self.config.get("accent_color", self.win_accent)
+        density = picker.devicePixelRatioF()
+        icon_key = (custom, accent, density)
+        if getattr(self, "_orb_palette_icon_key", None) != icon_key:
+            for row in range(picker.count()):
+                preset = picker.itemText(row)
+                colors = (tuple(RAINBOW_PALETTES[index][0] for index in (0, 2, 4))
+                          if preset == "Rainbow" else orb_palette(preset, custom, accent))
+                picker.setItemIcon(row, orb_palette_icon(colors, density))
+            self._orb_palette_icon_key = icon_key
+
+    def pick_orb_color(self):
+        color = QColorDialog.getColor(
+            QColor(self.config.get("orb_custom", "#7467dd")),
+            self._get_active_dialog_parent(),
+            "Choose Orb Color",
+        )
+        if color.isValid():
+            self.config["orb_custom"] = color.name()
+            self.orb_palette_picker.setCurrentText("Custom")
+            self.change_orb_settings()
 
     def update_swatch_highlights(self):
         if not hasattr(self, 'swatch_buttons'):
             return
         curr = self.config.get("accent_color", self.win_accent).upper()
+        matched = False
         for hex_code, btn in self.swatch_buttons:
-            btn.setChecked(hex_code.upper() == curr)
+            is_match = (hex_code.upper() == curr)
+            matched = matched or is_match
+            btn.setChecked(is_match)
             btn.update()
+        custom_btn = getattr(self, 'btn_custom_accent', None)
+        if custom_btn is not None:
+            custom_btn.setProperty("customAccentColor", "" if matched else curr)
+            custom_btn._bevel_key = None
+            custom_btn.update()
 
     def set_accent_color(self, hex_code):
         self.config["accent_color"] = hex_code
         self.preview.set_accent_color(hex_code)
+        self.preview.set_orbs(self.config, hex_code)
+        self.refresh_orb_swatches()
         if hasattr(self, 'stage_frame'):
             self.stage_frame.set_stage_theme(self.preview.clock_style, hex_code)
         self.sync_studio_clock()
@@ -5619,13 +8079,86 @@ class SettingsDialog(QDialog):
         self.sync_studio_clock()
 
     def step_scale(self, delta):
-        if hasattr(self, 'scale_slider'):
+        if self.preview.clock_style != AMBIENT_ONLY and hasattr(self, 'scale_slider'):
             new_val = max(15, min(95, self.scale_slider.value() + delta))
             self.scale_slider.setValue(new_val)
 
+    def refresh_ambient_controls(self):
+        locked = self.preview.ambient_locked
+        was_checked = self.ambient_cb.isChecked()
+        blocked = self.ambient_cb.blockSignals(True)
+        self.ambient_cb.setChecked(self.preview.show_bg)
+        self.ambient_cb.blockSignals(blocked)
+        if was_checked != self.ambient_cb.isChecked():
+            self.ambient_cb.animate_thumb(self.ambient_cb.isChecked())
+        ambient_only = self.preview.clock_style == AMBIENT_ONLY
+        self.ambient_cb.setEnabled(not (locked or ambient_only))
+        self.pixel_shift_cb.setToolTip(
+            "Slowly shifts the orb field to spread pixel use over time." if ambient_only else
+            "Gently moves the clock to spread pixel use over time."
+        )
+        self.set_ambient_caption_visible(ambient_only)
+        self.space_hint.setText("Return to last clock" if ambient_only else "Toggles Ambient Mode")
+        self.ambient_cb.setToolTip(
+            "Ambient orbs stay on in this mode." if ambient_only else
+            "Flip Clock remembers its own glow. Press Space to toggle it." if locked else
+            "Press Space to toggle the ambient glow."
+        )
+        if ambient_only or locked:
+            mode = self.preview.last_clock_style if ambient_only else 0
+            self.flip_hint_icon.setPixmap(self.shortcut_badges[mode].pixmap(
+                self.flip_hint_icon.size(), self.flip_hint_icon.devicePixelRatioF()
+            ))
+            description = f"Return to {MODE_NAMES[mode]}" if ambient_only else "Flip Clock only"
+            self.flip_hint_icon.setAccessibleName(description)
+            self.flip_hint_icon.setToolTip(description)
+        self.flip_hint_icon.setVisible(ambient_only or locked)
+        self.fit_studio_appearance()
+
+    def fit_studio_appearance(self):
+        studio = getattr(self, "studio", None)
+        if studio is None or not studio.isVisible():
+            return
+        drawer = studio.top_drawer
+        previous_size = drawer.size()
+        drawer.fit_content()
+        if drawer.size() != previous_size and studio.anim_top.state() != QPropertyAnimation.State.Running:
+            y = 24 if studio.top_open else -drawer.height() - 20
+            drawer.move((studio.width() - drawer.width()) // 2, y)
+
+    def set_ambient_caption_visible(self, visible):
+        if self.ambient_status_requested == visible:
+            return
+        self.ambient_status_requested = visible
+        self.ambient_status_reveal.set_expanded(visible)
+        fade = self.ambient_status_fade
+        fade.stop()
+        effect = self.ambient_status.graphicsEffect()
+        target = float(visible)
+        if not self.ambient_status_reveal.isVisible():
+            effect.setOpacity(target)
+            return
+        fade.setStartValue(effect.opacity())
+        fade.setEndValue(target)
+        fade.start()
+
+    def on_ambient_shortcut(self):
+        if self.pages.currentIndex() != self.preview.clock_style:
+            self.set_mode(self.preview.clock_style)
+        self.refresh_ambient_controls()
+        self.set_reset_state(0)
+        self.sync_studio_clock()
+
+    def on_flip_ambient_lock_changed(self, checked):
+        self.preview.flip_ambient_lock = checked
+        self.refresh_ambient_controls()
+        self.preview.anim_timer.setInterval(self.preview.target_frame_interval)
+        self.preview.update()
+        self.sync_studio_clock()
+
     def on_ambient_cb_changed(self, state=None):
         val = self.ambient_cb.isChecked()
-        self.preview.show_bg = val
+        self.preview.ambient_preference = val
         self.preview.anim_timer.setInterval(self.preview.target_frame_interval)
         self.config["ambient_mode"] = val
         self.preview.update()
@@ -5633,7 +8166,7 @@ class SettingsDialog(QDialog):
 
     def refresh_chime_enabled(self):
         enabled = self.hourly_chime_cb.isChecked()
-        for label in (self.sound_caption, self.vol_caption, self.lbl_chime_vol):
+        for label in (self.sound_caption, self.vol_caption):
             label.setStyleSheet("color: " + ("#E6E6E6" if enabled else "#858585") + "; font-size: 11px;")
         for control in (self.btn_test_chime, self.chime_sound_cb, self.btn_browse_sound,
                         self.chime_vol_slider, self.lbl_chime_vol):
@@ -5697,6 +8230,18 @@ class SettingsDialog(QDialog):
     def handle_sound_import(self, path):
         if not path or not os.path.exists(path):
             return
+        try:
+            size = os.path.getsize(path)
+            if size <= 0 or size > 25 * 1024 * 1024:
+                raise ValueError("Audio file must be between 1 byte and 25 MB.")
+            if path.lower().endswith(".wav"):
+                with wave.open(path, "rb") as w:
+                    if w.getnframes() <= 0:
+                        raise ValueError("WAV file contains no audio frames.")
+        except Exception as exc:
+            QMessageBox.warning(self._get_active_dialog_parent(), "Invalid Audio File", f"Could not load chime audio:\n{exc}")
+            self.refresh_chime_combobox()
+            return
         self.custom_chime_path = path
         self.config["custom_chime_path"] = path
         self.config["chime_preset"] = "custom"
@@ -5707,16 +8252,41 @@ class SettingsDialog(QDialog):
         self.sync_studio_clock()
 
     def on_bg_update_checked(self, has_update, latest_tag, body, download_url):
-        if has_update and hasattr(self, 'btn_update_badge'):
-            self.btn_update_badge.setText(f"✨ Update {latest_tag}")
-            self.btn_update_badge.setVisible(True)
+        if has_update:
             self.latest_update_info = (latest_tag, body, download_url)
+            if hasattr(self, 'btn_update_badge'):
+                self.btn_update_badge.setText(f"Update {latest_tag}")
+                if not self.btn_update_badge.isVisible():
+                    eff = getattr(self, '_update_badge_opacity', None)
+                    if eff is None:
+                        eff = QGraphicsOpacityEffect(self.btn_update_badge)
+                        self.btn_update_badge.setGraphicsEffect(eff)
+                        self._update_badge_opacity = eff
+                    eff.setOpacity(0.0)
+                    self.btn_update_badge.setVisible(True)
+                    anim = QPropertyAnimation(eff, b"opacity", self)
+                    anim.setDuration(180)
+                    anim.setStartValue(0.0)
+                    anim.setEndValue(1.0)
+                    anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+                    self._update_badge_anim = anim
+                    anim.start()
+            if getattr(self, 'studio', None) is not None and hasattr(self.studio, 'btn_info'):
+                self.studio.btn_info.set_has_update(True)
 
     def open_about_dialog(self, auto_check=False):
         dlg = AboutDialog(self, win_accent=self.win_accent, auto_check=auto_check)
         if hasattr(self, 'latest_update_info') and self.latest_update_info:
             latest_tag, body, download_url = self.latest_update_info
             dlg.on_update_result(True, latest_tag, body, download_url)
+        dlg.setWindowOpacity(0.0)
+        fade = QVariantAnimation(dlg)
+        fade.setDuration(180)
+        fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+        fade.setStartValue(0.0)
+        fade.setEndValue(1.0)
+        fade.valueChanged.connect(lambda v: dlg.setWindowOpacity(float(v)))
+        QTimer.singleShot(0, fade.start)
         dlg.exec()
 
     def update_leading_zero(self, state=None):
@@ -5822,15 +8392,26 @@ class SettingsDialog(QDialog):
     def handle_font_import(self, path):
         if not path or not os.path.exists(path):
             return
-        self.primary_font = path
+        try:
+            size = os.path.getsize(path)
+            if size <= 0 or size > 25 * 1024 * 1024:
+                raise ValueError("Font file must be between 1 byte and 25 MB.")
+        except OSError as exc:
+            QMessageBox.warning(self._get_active_dialog_parent(), "Invalid Font File", f"Could not read font file:\n{exc}")
+            self.refresh_font_combobox()
+            return
+        except ValueError as exc:
+            QMessageBox.warning(self._get_active_dialog_parent(), "Invalid Font File", str(exc))
+            self.refresh_font_combobox()
+            return
         font_id = QFontDatabase.addApplicationFont(path)
-        family = ""
-        if font_id != -1:
-            families = QFontDatabase.applicationFontFamilies(font_id)
-            if families:
-                family = families[0]
-        if not family:
-            family = os.path.splitext(os.path.basename(path))[0]
+        if font_id == -1:
+            QMessageBox.warning(self._get_active_dialog_parent(), "Invalid Font File", "That file is not a valid TrueType or OpenType font.")
+            self.refresh_font_combobox()
+            return
+        families = QFontDatabase.applicationFontFamilies(font_id)
+        family = families[0] if families else os.path.splitext(os.path.basename(path))[0]
+        self.primary_font = path
         self.preview.primary_font = path
         self.preview.primary_font_family = family
         self.preview.dino_font = family
@@ -5870,7 +8451,7 @@ class SettingsDialog(QDialog):
         else:
             self.primary_font = ""
             self.preview.primary_font = ""
-            self.preview.primary_font_family = "Google Sans"
+            self.preview.primary_font_family = "" if sys.platform.startswith("linux") else "Google Sans"
             self.preview.dino_font = self.saved_dino_font if self.saved_dino_font else "Bungee"
             
         self.refresh_font_combobox()
@@ -5921,6 +8502,24 @@ class SettingsDialog(QDialog):
 
     def handle_character_import(self, path):
         if not path or not os.path.exists(path):
+            return
+        try:
+            size = os.path.getsize(path)
+            if size <= 0 or size > 15 * 1024 * 1024:
+                raise ValueError("Sprite image must be between 1 byte and 15 MB.")
+            from PyQt6.QtGui import QImageReader
+            reader = QImageReader(path)
+            img_size = reader.size()
+            if img_size.isValid() and (img_size.width() > 4096 or img_size.height() > 4096):
+                raise ValueError("Sprite image dimensions must not exceed 4096×4096 pixels.")
+        except Exception as exc:
+            QMessageBox.warning(self._get_active_dialog_parent(), "Invalid Sprite Image", f"Could not load sprite image:\n{exc}")
+            self.refresh_char_combobox()
+            return
+        probe = QPixmap(path)
+        if probe.isNull():
+            QMessageBox.warning(self._get_active_dialog_parent(), "Invalid Sprite Image", "That file is not a supported or readable image.")
+            self.refresh_char_combobox()
             return
         self.custom_character_image = path
         self.preview.character_type = "custom"
@@ -5975,9 +8574,21 @@ class SettingsDialog(QDialog):
         super().paintEvent(event)
 
 
-if __name__ == '__main__':
+def main():
+    if sys.platform.startswith("linux") and "--idle-fire" in sys.argv:
+        return linux_idle.main(["fire"])
+    if sys.platform.startswith("linux") and os.environ.get("XDG_RUNTIME_DIR"):
+        automatic = "--from-idle" in sys.argv
+        display_lock = linux_idle.hold_display(automatic)
+        if automatic and display_lock is None:
+            return 0
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)
+    if sys.platform.startswith("linux"):
+        app.setDesktopFileName(linux_idle.APP_ID)
+        app.setApplicationName(linux_idle.APP_ID)
+        if "--from-idle" in sys.argv and not linux_idle.monitor_session(app):
+            return 0
     load_ui_font()
     
     ui_font = QFont(["Google Sans Flex", "Segoe UI Emoji", "Arial", "sans-serif"])
@@ -5991,11 +8602,8 @@ if __name__ == '__main__':
     if os.path.exists(logo_path):
         app.setWindowIcon(QIcon(os.path.join(os.path.dirname(logo_path), "app_icon_taskbar.png")))
         
-    font_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Bungee-Regular.ttf")
-    if getattr(sys, 'frozen', False):
-        font_path = os.path.join(sys._MEIPASS, "Bungee-Regular.ttf")
-    QFontDatabase.addApplicationFont(font_path)
-    
+    load_clock_font()
+
     # Parse CLI arguments for Windows & Linux
     # Windows passes: '/c', '/p65535', or '/s'
     # Linux / standard CLI passes: '--settings', '--config', '-c', '--fullscreen', '-s'
@@ -6015,10 +8623,7 @@ if __name__ == '__main__':
         elif arg_lower.startswith('/s') or arg_lower.startswith('-s'):
             mode = 's'
             
-    if sys.platform.startswith("linux"):
-        config_dir = os.path.join(os.environ.get('XDG_CONFIG_HOME', os.path.expanduser('~/.config')), 'dinoscreener')
-    else:
-        config_dir = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), 'Dinoscreener')
+    config_dir = get_app_config_dir()
     config_path = os.path.join(config_dir, 'config.json')
     
     if '--demo-verify' in sys.argv:
@@ -6036,7 +8641,7 @@ if __name__ == '__main__':
                 output = os.path.dirname(os.path.abspath(sys.executable))
                 try:
                     cards = (dialog.card_mode, dialog.card_disp, dialog.card_sys)
-                    for mode_index in (0, 1, 2):
+                    for mode_index in range(len(MODE_NAMES)):
                         dialog.set_mode(mode_index)
                         app.processEvents()
                         save_demo_capture(dialog,os.path.join(output, f'packaged-mode-{mode_index}.png'))
@@ -6051,12 +8656,45 @@ if __name__ == '__main__':
                         dialog.test_fullscreen()
                         studio = dialog.studio
                         app.processEvents()
+                        canvas = studio.clock
+                        for offset in range(1, len(MODE_NAMES) + 1):
+                            next_mode = (mode_index + offset) % len(MODE_NAMES)
+                            studio.mode_capsule.expand()
+                            studio.mode_capsule.mode_buttons[next_mode].click()
+                            app.processEvents()
+                            assert studio.clock is canvas and canvas.isVisible() and studio.isFullScreen()
+                            assert canvas.clock_style == next_mode == dialog.pages.currentIndex()
+                            assert not dialog.preview.anim_timer.isActive()
+                            gpu = canvas._gpu_surface
+                            if gpu is not None and gpu.isValid():
+                                # The glow intentionally fades in from black on a mode change.
+                                if next_mode == AMBIENT_ONLY:
+                                    from PyQt6.QtTest import QTest
+                                    QTest.qWait(550)
+                                minimum_lightness = 3 if next_mode == AMBIENT_ONLY else 30
+                                sample = gpu.grabFramebuffer().scaled(96, 54, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                                assert any(sample.pixelColor(x, y).lightness() > minimum_lightness
+                                           for y in range(sample.height()) for x in range(sample.width())), "Empty Studio frame"
                         studio.show_about()
-                        app.processEvents()
+                        deadline_about = time.monotonic() + 0.22
+                        while time.monotonic() < deadline_about:
+                            app.processEvents()
                         close = studio.about_modal.findChild(QPushButton, 'closeIconBtn')
-                        assert close.width() == 36 and close.accessibleName() == 'Close About'
+                        assert close.width() == close.height() == 36 and close.accessibleName() == 'Close About'
+                        panel = studio.about_modal
+                        assert close.y() == panel.width() - close.x() - close.width(), "Unequal close button insets"
                         save_demo_capture(studio,os.path.join(output, f'packaged-studio-frost-{mode_index}.png'))
-                        studio.hide_about()
+                        from PyQt6.QtGui import QMouseEvent
+                        close_point = close.mapToGlobal(close.rect().center())
+                        for kind in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease):
+                            held = Qt.MouseButton.LeftButton if kind == QEvent.Type.MouseButtonPress else Qt.MouseButton.NoButton
+                            event = QMouseEvent(kind, QPointF(studio.clock.mapFromGlobal(close_point)), QPointF(close_point),
+                                                Qt.MouseButton.LeftButton, held, Qt.KeyboardModifier.NoModifier)
+                            app.sendEvent(studio.clock, event)
+                        deadline_about = time.monotonic() + 0.40
+                        while time.monotonic() < deadline_about and studio.about_modal.isVisible():
+                            app.processEvents()
+                        assert not studio.about_modal.isVisible(), "Studio About X did not dismiss via canvas"
                         from PyQt6.QtGui import QEnterEvent
                         for edge in ('left','top','right'):
                             grabber = getattr(studio, edge+'_grabber')
@@ -6093,10 +8731,23 @@ if __name__ == '__main__':
                     json.dump(report, file, indent=2)
                 app.exit(0 if report['passed'] else 1)
             QTimer.singleShot(200, verify_packaged_demo)
-        sys.exit(app.exec())
+        rc = 0
+        try:
+            rc = app.exec()
+        finally:
+            dialog._prepare_exit()
+            for worker in app.findChildren(QThread):
+                if worker is not getattr(app, '_rotary_weather', None) and worker.isRunning():
+                    worker.wait(2000)
+            dialog.close()
+            dialog.deleteLater()
+            app.processEvents()
+            del dialog
+            app.processEvents()
+        return rc
     elif mode == 'p':
         # Preview mode inside small settings window. Not supported gracefully in PyQt without heavy win32 embedding.
-        sys.exit(0)
+        return 0
         
     # Standard full screen start mode
     default_config = {
@@ -6109,10 +8760,9 @@ if __name__ == '__main__':
         "strict_exit": False,
         "enable_win_key": False,
         "brightness": 100,
-        "clock_style": 1,
+        "clock_style": 2,
         "clock_scales": {"0": 0.45, "1": 0.45, "2": 0.45},
         "use_24hr": False,
-        "leading_zero": False,
         "live_weather": False,
         "pixel_shift": False,
         "hourly_chime": False,
@@ -6122,46 +8772,79 @@ if __name__ == '__main__':
         "primary_font": "",
         "dino_font": "Bungee",
         "character_type": "dino",
-        "custom_character_image": ""
+        "custom_character_image": "",
+        "last_update_check": 0.0,
+        "last_notified_tag": "",
+        "update_etag": "",
     }
     
     if os.path.exists(config_path):
         try:
-            with open(config_path, 'r') as f:
-                default_config.update(json.load(f))
+            with open(config_path, 'r', encoding='utf-8') as f:
+                loaded = json.load(f)
+            default_config = sanitize_desktop_config(default_config, loaded)
         except Exception:
             pass
             
     if default_config.get('accent_color') == '#D0D0D0':
         default_config['accent_color'] = get_windows_accent_color()
-    ex = CrispAestheticFlipClock(
-        accent_color=default_config["accent_color"], 
-        enable_win_key=default_config["enable_win_key"], 
-        strict_exit=default_config["strict_exit"],
-        show_info=default_config["show_info"],
-        show_weather=default_config.get("show_weather", default_config.get("show_info", True)),
-        show_battery=default_config.get("show_battery", default_config.get("show_info", True)),
-        use_fahrenheit=default_config.get("use_fahrenheit", default_config.get("live_weather", False)),
-        ambient_mode=default_config.get("ambient_mode", False),
-        brightness=default_config.get("brightness", 100),
-        clock_style=default_config.get("clock_style", 1),
-        clock_scales=default_config.get("clock_scales", {"0": 0.45, "1": 0.45, "2": 0.45}),
-        use_24hr=default_config.get("use_24hr", False),
-        leading_zeros=default_config.get("leading_zeros", default_config.get("leading_zero", False)),
-        config_path=config_path,
-        full_config=default_config,
-        ignore_media_keys=default_config.get("ignore_media_keys", False),
-        dino_font=default_config.get("dino_font", "Bungee"),
-        live_weather=default_config.get("show_weather", True),
-        pixel_shift=default_config.get("pixel_shift", False),
-        hourly_chime=default_config.get("hourly_chime", False),
-        chime_preset=default_config.get("chime_preset", "acoustic_bell"),
-        chime_volume=default_config.get("chime_volume", 45),
-        custom_chime_path=default_config.get("custom_chime_path", ""),
-        primary_font=default_config.get("primary_font", ""),
-        character_type=default_config.get("character_type", "dino"),
-        custom_character_image=default_config.get("custom_character_image", "")
-    )
-    sys.exit(app.exec())
+    idle_update_state = {"lock": threading.Lock(), "pending_toast": ""}
+    if should_run_idle_update_check(default_config):
+        threading.Thread(
+            target=perform_idle_update_check,
+            args=(config_path, default_config, idle_update_state),
+            daemon=True,
+        ).start()
+    screens = QApplication.screens() or [None]
+    clocks = []
+    for idx, scr in enumerate(screens):
+        clocks.append(CrispAestheticFlipClock(
+            accent_color=default_config["accent_color"], 
+            enable_win_key=default_config["enable_win_key"], 
+            strict_exit=default_config["strict_exit"],
+            show_info=default_config["show_info"],
+            show_weather=default_config.get("show_weather", default_config.get("show_info", True)),
+            show_battery=default_config.get("show_battery", default_config.get("show_info", True)),
+            use_fahrenheit=default_config.get("use_fahrenheit", default_config.get("live_weather", False)),
+            ambient_mode=default_config.get("ambient_mode", False),
+            flip_ambient_lock=default_config.get("flip_ambient_lock", True),
+            flip_ambient_mode=default_config.get("flip_ambient_mode", True),
+            brightness=default_config.get("brightness", 100),
+            clock_style=default_config.get("clock_style", 1),
+            clock_scales=default_config.get("clock_scales", {"0": 0.45, "1": 0.45, "2": 0.45}),
+            use_24hr=default_config.get("use_24hr", False),
+            leading_zeros=default_config.get("leading_zeros", default_config.get("leading_zero")),
+            config_path=config_path,
+            full_config=default_config,
+            ignore_media_keys=default_config.get("ignore_media_keys", False),
+            dino_font=default_config.get("dino_font", "Bungee"),
+            live_weather=default_config.get("show_weather", True),
+            pixel_shift=default_config.get("pixel_shift", False),
+            hourly_chime=default_config.get("hourly_chime", False) if idx == 0 else False,
+            chime_preset=default_config.get("chime_preset", "acoustic_bell"),
+            chime_volume=default_config.get("chime_volume", 45),
+            custom_chime_path=default_config.get("custom_chime_path", ""),
+            primary_font=default_config.get("primary_font", ""),
+            character_type=default_config.get("character_type", "dino"),
+            custom_character_image=default_config.get("custom_character_image", ""),
+            target_screen=scr
+        ))
+    rc = 0
+    try:
+        rc = app.exec()
+    finally:
+        for clk in clocks:
+            clk.anim_timer.stop()
+            clk.sync_timer.stop()
+            clk.deleteLater()
+        app.processEvents()
+        clocks.clear()
+        app.processEvents()
+    flush_idle_update_toast(config_path, default_config, idle_update_state)
+    return rc
+
+
+if __name__ == '__main__':
+    sys.exit(main())
 
 

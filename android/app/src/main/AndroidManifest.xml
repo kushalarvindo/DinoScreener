@@ -1,0 +1,112 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+ <uses-permission android:name="android.permission.INTERNET"/>
+ <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+ <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+ <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+ <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+ <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+ <application android:name=".DinoScreenerApp" android:theme="@style/Theme.Dinoscreener" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round" android:label="DinoScreener" android:allowBackup="false" android:enableOnBackInvokedCallback="true">
+   <activity android:name=".Home" android:exported="true" android:launchMode="singleTop" android:windowSoftInputMode="adjustResize">
+     <intent-filter>
+       <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES"/>
+     </intent-filter>
+   </activity>
+   <activity-alias
+     android:name="${applicationId}.LauncherEntry"
+     android:enabled="true"
+     android:exported="true"
+     android:icon="@mipmap/ic_launcher"
+     android:roundIcon="@mipmap/ic_launcher_round"
+     android:label="DinoScreener"
+     android:targetActivity=".Home">
+     <intent-filter>
+       <action android:name="android.intent.action.MAIN"/>
+       <category android:name="android.intent.category.LAUNCHER"/>
+     </intent-filter>
+     <meta-data
+       android:name="android.app.shortcuts"
+       android:resource="@xml/shortcuts"/>
+   </activity-alias>
+   <activity
+     android:name=".Desk"
+     android:exported="true"
+     android:launchMode="singleTask"
+     android:taskAffinity=".desk"
+     android:excludeFromRecents="true"
+     android:showWhenLocked="true"
+     android:theme="@style/Theme.Dinoscreener.Desk"
+     android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden">
+     <intent-filter>
+       <action android:name="com.kushalarvindo.dinoscreener.ACTION_DESK_MODE"/>
+       <category android:name="android.intent.category.DEFAULT"/>
+     </intent-filter>
+   </activity>
+   <service android:name=".ChargingClock" android:exported="true" android:permission="android.permission.BIND_DREAM_SERVICE">
+     <intent-filter><action android:name="android.service.dreams.DreamService"/></intent-filter>
+     <meta-data android:name="android.service.dream" android:resource="@xml/dream"/>
+   </service>
+   <service android:name=".MediaListener" android:exported="true" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+     <intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter>
+   </service>
+   <service
+     android:name=".QuickTileService"
+     android:exported="true"
+     android:icon="@drawable/badge_dino"
+     android:label="DinoScreener"
+     android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+     tools:targetApi="n">
+     <intent-filter>
+       <action android:name="android.service.quicksettings.action.QS_TILE"/>
+     </intent-filter>
+   </service>
+   <service
+     android:name=".DeskTileService"
+     android:exported="true"
+     android:icon="@drawable/ic_desk_duotone"
+     android:label="Desk mode"
+     android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+     tools:targetApi="n">
+     <intent-filter>
+       <action android:name="android.service.quicksettings.action.QS_TILE"/>
+     </intent-filter>
+   </service>
+   <receiver
+     android:name=".DeskWidgetProvider"
+     android:exported="true"
+     android:label="Desk mode">
+     <intent-filter>
+       <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>
+     </intent-filter>
+     <meta-data
+       android:name="android.appwidget.provider"
+       android:resource="@xml/desk_widget_info"/>
+   </receiver>
+   <service
+     android:name=".UpdateCheckJobService"
+     android:exported="false"
+     android:permission="android.permission.BIND_JOB_SERVICE"/>
+   <receiver
+     android:name=".UpdateActionReceiver"
+     android:exported="false">
+     <intent-filter>
+       <action android:name="com.kushalarvindo.dinoscreener.ACTION_DOWNLOAD_UPDATE"/>
+     </intent-filter>
+   </receiver>
+   <receiver
+     android:name=".UpdateDownloadReceiver"
+     android:exported="true">
+     <intent-filter>
+       <action android:name="android.intent.action.DOWNLOAD_COMPLETE"/>
+     </intent-filter>
+   </receiver>
+   <provider
+     android:name="androidx.core.content.FileProvider"
+     android:authorities="${applicationId}.fileprovider"
+     android:exported="false"
+     android:grantUriPermissions="true">
+     <meta-data
+       android:name="android.support.FILE_PROVIDER_PATHS"
+       android:resource="@xml/file_paths"/>
+   </provider>
+ </application>
+</manifest>

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="desk_widget_description">Cycle screensaver modes cleanly from the Vernier dial bar, or tap the keycap to launch Desk mode.</string>
+    <string name="desk_widget_open_desc">Open Desk mode</string>
+    <string name="desk_widget_cycle_desc">Cycle screensaver mode or turn off</string>
+    <string name="desk_shortcut_short">Desk mode</string>
+    <string name="desk_shortcut_long">Open Desk mode</string>
+</resources>

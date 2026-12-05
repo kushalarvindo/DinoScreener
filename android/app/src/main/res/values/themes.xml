@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.Dinoscreener" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#1B1C24</item>
+    </style>
+
+    <style name="Theme.Dinoscreener.Desk" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#000000</item>
+    </style>
+</resources>

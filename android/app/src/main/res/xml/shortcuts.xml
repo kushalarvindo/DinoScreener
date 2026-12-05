@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    tools:targetApi="n_mr1">
+    <shortcut
+        android:shortcutId="desk_mode"
+        android:enabled="true"
+        android:icon="@drawable/ic_desk_duotone"
+        android:shortcutShortLabel="@string/desk_shortcut_short"
+        android:shortcutLongLabel="@string/desk_shortcut_long">
+        <intent
+            android:action="com.kushalarvindo.dinoscreener.ACTION_DESK_MODE"
+            android:targetPackage="com.kushalarvindo.dinoscreener"
+            android:targetClass="com.kushalarvindo.dinoscreener.Desk"/>
+    </shortcut>
+</shortcuts>

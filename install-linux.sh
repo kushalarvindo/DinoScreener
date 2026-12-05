@@ -22,17 +22,23 @@ elif [ -f "$SCRIPT_DIR/dinoscreener-linux-x86_64" ]; then
     cp "$SCRIPT_DIR/dinoscreener-linux-x86_64" "$INSTALL_DIR/dinoscreener"
     chmod +x "$INSTALL_DIR/dinoscreener"
     echo "✓ Installed binary to $INSTALL_DIR/dinoscreener"
+else
+    echo "Error: Could not find 'dinoscreener' or 'dinoscreener-linux-x86_64' in $SCRIPT_DIR." >&2
+    exit 1
 fi
 
-# Copy icon
-if [ -f "$SCRIPT_DIR/app_icon.png" ]; then
+# Copy icon (prefer 256x256 taskbar icon if present)
+if [ -f "$SCRIPT_DIR/app_icon_taskbar.png" ]; then
+    cp "$SCRIPT_DIR/app_icon_taskbar.png" "$ICON_DIR/dinoscreener.png"
+    echo "✓ Installed icon to $ICON_DIR/dinoscreener.png"
+elif [ -f "$SCRIPT_DIR/app_icon.png" ]; then
     cp "$SCRIPT_DIR/app_icon.png" "$ICON_DIR/dinoscreener.png"
     echo "✓ Installed icon to $ICON_DIR/dinoscreener.png"
 fi
 
-# Copy desktop entry
+# Copy desktop entry with absolute binary path so GUI launchers don't depend on PATH
 if [ -f "$SCRIPT_DIR/dinoscreener.desktop" ]; then
-    cp "$SCRIPT_DIR/dinoscreener.desktop" "$DESKTOP_DIR/dinoscreener.desktop"
+    sed "s|^Exec=dinoscreener|Exec=$INSTALL_DIR/dinoscreener|g" "$SCRIPT_DIR/dinoscreener.desktop" > "$DESKTOP_DIR/dinoscreener.desktop"
     echo "✓ Installed desktop entry to $DESKTOP_DIR/dinoscreener.desktop"
 fi
 

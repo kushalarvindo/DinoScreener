@@ -23,7 +23,9 @@ a.binaries = [(dest, str(qt_bin / Path(src).name), kind)
               else (dest, src, kind) for dest, src, kind in a.binaries]
 a.binaries += [(p.name, str(p), 'BINARY') for p in qt_bin.glob('*.dll') if p.name.lower().startswith(('msvcp', 'vcruntime', 'concrt'))]
 import os
-a.binaries = [(dest, os.path.join(os.environ['SystemRoot'], 'System32', 'icuuc.dll'), kind) if dest.lower() == 'icuuc.dll' else (dest, src, kind) for dest, src, kind in a.binaries]
+icuuc_path = os.path.join(os.environ.get('SystemRoot', ''), 'System32', 'icuuc.dll')
+if os.path.exists(icuuc_path):
+    a.binaries = [(dest, icuuc_path, kind) if dest.lower() == 'icuuc.dll' else (dest, src, kind) for dest, src, kind in a.binaries]
 pyz = PYZ(a.pure)
 
 exe = EXE(
